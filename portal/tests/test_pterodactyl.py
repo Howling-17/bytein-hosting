@@ -72,6 +72,7 @@ class PterodactylProvisioningTests(unittest.TestCase):
             memory_mib=1024,
             disk_gib=3,
             backup_slots=2,
+            cpu_percent=350,
         )
         client.close()
 
@@ -85,6 +86,7 @@ class PterodactylProvisioningTests(unittest.TestCase):
         self.assertEqual(server_payload["user"], 17)
         self.assertEqual(server_payload["limits"]["memory"], 1024)
         self.assertEqual(server_payload["limits"]["disk"], 3072)
+        self.assertEqual(server_payload["limits"]["cpu"], 350)
         self.assertEqual(server_payload["feature_limits"]["backups"], 2)
         self.assertEqual(server_payload["deploy"]["locations"], [4])
         self.assertFalse(server_payload["start_on_completion"])
