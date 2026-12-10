@@ -4,7 +4,7 @@ Segunda versión de ByteIN Hosting, basada en Pterodactyl/Wings. Tiene su propio
 
 ## Versionado y cambios
 
-La versión actual está en `VERSION`. El historial de cambios de cada versión se mantiene en [`CHANGELOG.md`](CHANGELOG.md). Esta rama prepara la versión 2.1.0; revisa y prueba los cambios antes de desplegarla.
+La versión actual está en `VERSION`. El historial de cambios de cada versión se mantiene en [`CHANGELOG.md`](CHANGELOG.md). La versión 2.1.0 está integrada en `main`. Consulta `CHANGELOG.md` para ver los cambios y las validaciones antes de desplegarla.
 
 ## Componentes
 
