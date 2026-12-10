@@ -1,4 +1,4 @@
-# Operación de ByteIN Hosting
+# Operación de ByteIN Hosting 2.1.0
 
 Esta guía describe el despliegue autónomo del Panel y un nodo Wings. No requiere servicios del ByteIN Panel.
 
@@ -15,7 +15,7 @@ docker compose ps
 
 El portal comercial se publica solo en `127.0.0.1:8090`, el Panel en `127.0.0.1:8081` y Mailpit en `127.0.0.1:8026`. El primer administrador del portal se crea con `BYTEIN_BOOTSTRAP_ADMIN_EMAIL` y `BYTEIN_BOOTSTRAP_ADMIN_PASSWORD` durante su primer arranque. Cambiar esos valores después no cambia la contraseña de una cuenta ya creada. Los registros requieren verificación de correo; recuperación y reenvío usan SMTP. En desarrollo, abre `http://localhost:8026`, localiza el mensaje para tu correo y pulsa el enlace de verificación. Mailpit captura mensajes y no los reenvía a Internet. Las bases de datos del portal y de Pterodactyl son independientes.
 
-Los comprobantes aceptan PDF, PNG o JPEG de hasta 5 MiB y se guardan bajo `BYTEIN_PORTAL_HOST_DATA_PATH`; el recibo descargable es una confirmación HTML del pago registrado, no una factura fiscal. La autenticación usa contraseñas Argon2, sesiones HTTP-only de 12 horas, verificación de correo y bloqueo temporal tras 8 contraseñas fallidas. Mantén las solicitudes autenticadas detrás de TLS en cualquier despliegue público.
+Los comprobantes aceptan PDF, PNG o JPEG de hasta 5 MiB y se guardan bajo `BYTEIN_PORTAL_HOST_DATA_PATH`; el recibo descargable es una confirmación HTML del pago registrado, no una factura fiscal. La autenticación usa contraseñas Argon2, sesiones HTTP-only de 12 horas, verificación de correo y bloqueo temporal tras 8 contraseñas fallidas. Mantén las solicitudes autenticadas detrás de TLS en cualquier despliegue público. Configura `BYTEIN_COOKIE_SECURE=true` en el `.env` de producción para que el navegador solo envíe la cookie de sesión por HTTPS; conserva `false` únicamente para desarrollo local por HTTP. Compose y la aplicación usan `true` como valor predeterminado. La aplicación valida el origen completo de todas las solicitudes mutables (incluido el inicio de sesión): esquema y host deben coincidir, y se rechazan `Origin`/`Referer` ausentes. Si hay un proxy inverso TLS, debe sobrescribir `Host` y `X-Forwarded-Proto` con los valores públicos reales.
 
 ## Almacenamiento en otro disco
 
@@ -72,7 +72,7 @@ El portal puede administrar los contratos sin conexión a Pterodactyl. Para que 
    Sustituye los IDs por los de tu Panel. `INTERNAL_URL` es la dirección del servicio Panel dentro del Compose; `PUBLIC_URL` es la dirección a la que navegará el usuario. La API key solo se entrega al contenedor `portal`.
 4. Reconstruye el portal: `docker compose up -d --build portal`. La sección de creación de servicios se habilita cuando API key e IDs están configurados.
 
-Al crear el primer servicio de un cliente, el portal crea su cuenta Pterodactyl con contraseña aleatoria y aprovisiona el servidor con los límites del contrato y un `external_id` idempotente. El cliente establece la contraseña de Pterodactyl mediante el correo de restablecimiento; en desarrollo, comprueba Mailpit. Suspender, cancelar o vencer el contrato suspende los servidores asociados; reactivar el contrato los reactiva.
+Al crear el primer servicio de un cliente, el portal crea su cuenta Pterodactyl con contraseña aleatoria y aprovisiona el servidor con los límites del contrato (RAM, disco, backups y CPU por servicio) y un `external_id` idempotente. El porcentaje de CPU se configura en cada plan comercial y queda copiado en el contrato al solicitarlo. El cliente establece la contraseña de Pterodactyl mediante el correo de restablecimiento; en desarrollo, comprueba Mailpit. Suspender, cancelar o vencer el contrato suspende los servidores asociados; reactivar el contrato los reactiva.
 
 ### Administración de servicios desde el portal
 

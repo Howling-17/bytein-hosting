@@ -158,6 +158,7 @@ class PterodactylClient:
         memory_mib: int,
         disk_gib: int,
         backup_slots: int,
+        cpu_percent: int | None = None,
     ) -> dict:
         try:
             existing = self._request("GET", f"/servers/external/{quote(external_id, safe='')}")["attributes"]
@@ -182,7 +183,7 @@ class PterodactylClient:
                 "swap": 0,
                 "disk": disk_gib * 1024,
                 "io": self.settings.io_weight,
-                "cpu": self.settings.cpu_percent,
+                "cpu": cpu_percent if cpu_percent is not None else self.settings.cpu_percent,
                 "threads": None,
             },
             "feature_limits": {"databases": 0, "allocations": 1, "backups": backup_slots},

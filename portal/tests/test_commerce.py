@@ -3,12 +3,14 @@ import os
 import re
 import tempfile
 import unittest
+from datetime import timedelta
 from urllib.parse import parse_qs, urlparse
 from unittest.mock import Mock, patch
 
 os.environ["PORTAL_DATABASE_URL"] = "sqlite://"
 os.environ["BYTEIN_BOOTSTRAP_ADMIN_EMAIL"] = "admin@test.bytein"
 os.environ["BYTEIN_BOOTSTRAP_ADMIN_PASSWORD"] = "test-admin-password-123"
+os.environ["BYTEIN_COOKIE_SECURE"] = "false"
 TEST_DATA_DIR = tempfile.mkdtemp(prefix="bytein-portal-tests-")
 os.environ["BYTEIN_PORTAL_DATA_DIR"] = TEST_DATA_DIR
 
@@ -16,13 +18,13 @@ from fastapi.testclient import TestClient
 
 from app.database import Base, SessionLocal, engine
 from app.main import app
-from app.models import SchemaVersion
+from app.models import Contract, SchemaVersion, utc_now
 
 
 class CommercePortalTests(unittest.TestCase):
     def setUp(self) -> None:
         Base.metadata.drop_all(bind=engine)
-        self.client = TestClient(app)
+        self.client = TestClient(app, headers={"Origin": "http://testserver"})
         self.client.__enter__()
 
     def tearDown(self) -> None:
@@ -45,6 +47,7 @@ class CommercePortalTests(unittest.TestCase):
             "memory_limit_mib": 1024,
             "disk_limit_gib": 5,
             "backup_slots": 2,
+            "cpu_limit_percent": 350,
             "monthly_price_cents": 1250,
             "currency": "USD",
             "duration_months": 3,
@@ -105,12 +108,42 @@ class CommercePortalTests(unittest.TestCase):
         approval = self.client.patch(f"/api/admin/contracts/{contract['id']}", json={"status": "active"})
         self.assertEqual(approval.status_code, 200, approval.text)
         self.assertEqual(approval.json()["payment_status"], "paid")
+        self.assertEqual(approval.json()["cpu_limit_percent"], 350)
         self.assertIsNotNone(approval.json()["starts_at"])
         self.assertIsNotNone(approval.json()["expires_at"])
+        original_start = approval.json()["starts_at"]
+        original_expiry = approval.json()["expires_at"]
+        suspended = self.client.patch(f"/api/admin/contracts/{contract['id']}", json={"status": "suspended"})
+        self.assertEqual(suspended.status_code, 200, suspended.text)
+        reactivated = self.client.patch(f"/api/admin/contracts/{contract['id']}", json={"status": "active"})
+        self.assertEqual(reactivated.status_code, 200, reactivated.text)
+        self.assertEqual(reactivated.json()["starts_at"], original_start)
+        self.assertEqual(reactivated.json()["expires_at"], original_expiry)
 
         audit = self.client.get("/api/admin/audit")
         self.assertEqual(audit.status_code, 200)
         self.assertTrue(any(event["action"] == "contract.status" for event in audit.json()))
+
+    def test_expired_suspended_contract_cannot_be_reactivated(self) -> None:
+        self.login_admin()
+        plan = self.create_plan()
+        self.client.post("/api/auth/logout")
+        self.register_customer("expired-contract@example.com", "Expired Contract", "expired-contract-password")
+        contract = self.client.post("/api/contracts", json={"plan_id": plan["id"]}).json()
+        self.client.post("/api/auth/logout")
+        self.login_admin()
+        activated = self.client.patch(f"/api/admin/contracts/{contract['id']}", json={"status": "active"})
+        self.assertEqual(activated.status_code, 200, activated.text)
+        suspended = self.client.patch(f"/api/admin/contracts/{contract['id']}", json={"status": "suspended"})
+        self.assertEqual(suspended.status_code, 200, suspended.text)
+
+        with SessionLocal() as db:
+            stored = db.get(Contract, contract["id"])
+            stored.expires_at = utc_now() - timedelta(days=1)
+            db.commit()
+
+        reactivated = self.client.patch(f"/api/admin/contracts/{contract['id']}", json={"status": "active"})
+        self.assertEqual(reactivated.status_code, 409, reactivated.text)
 
     def test_customers_cannot_manage_plans_and_pending_payment_does_not_activate(self) -> None:
         self.login_admin()
@@ -131,7 +164,7 @@ class CommercePortalTests(unittest.TestCase):
     def test_schema_baseline_is_versioned(self) -> None:
         with SessionLocal() as db:
             version = db.query(SchemaVersion.version).order_by(SchemaVersion.version.desc()).limit(1).scalar()
-        self.assertEqual(version, 3)
+        self.assertEqual(version, 4)
 
     def test_unverified_customers_cannot_login_and_can_resend_verification(self) -> None:
         with patch("app.main.send_portal_email") as send_email:
@@ -347,6 +380,7 @@ class CommercePortalTests(unittest.TestCase):
             memory_mib=1024,
             disk_gib=5,
             backup_slots=2,
+            cpu_percent=350,
         )
         customer_contract = self.client.get("/api/contracts").json()[0]
         self.assertEqual(customer_contract["used_services"], 1)
