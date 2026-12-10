@@ -2,7 +2,11 @@
 
 Segunda versión de ByteIN Hosting, basada en Pterodactyl/Wings. Tiene su propio repositorio, Compose, configuración y datos; no depende en ejecución de ByteIN Hosting 1.0.
 
-## Versionado y cambios\n\nLa versión actual está en `VERSION`. El historial de cambios de cada versión se mantiene en [`CHANGELOG.md`](CHANGELOG.md). Esta rama prepara la versión 2.1.0; revisa y prueba los cambios antes de desplegarla.\n\n## Componentes
+## Versionado y cambios
+
+La versión actual está en `VERSION`. El historial de cambios de cada versión se mantiene en [`CHANGELOG.md`](CHANGELOG.md). Esta rama prepara la versión 2.1.0; revisa y prueba los cambios antes de desplegarla.
+
+## Componentes
 
 - Panel upstream de Pterodactyl `v1.15.1`, personalizado con marca ByteIN.
 - Wings `v1.13.3` como daemon de nodos; se instala en un host Linux separado.
