@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 os.environ["PORTAL_DATABASE_URL"] = "sqlite://"
 os.environ["BYTEIN_BOOTSTRAP_ADMIN_EMAIL"] = "admin@test.bytein"
 os.environ["BYTEIN_BOOTSTRAP_ADMIN_PASSWORD"] = "test-admin-password-123"
+os.environ["BYTEIN_COOKIE_SECURE"] = "false"
 TEST_DATA_DIR = tempfile.mkdtemp(prefix="bytein-portal-tests-")
 os.environ["BYTEIN_PORTAL_DATA_DIR"] = TEST_DATA_DIR
 
