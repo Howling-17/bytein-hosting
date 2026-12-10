@@ -40,7 +40,17 @@ def add_extra_contract_capacity(connection: Connection) -> None:
         ))
 
 
+def add_cpu_limits(connection: Connection) -> None:
+    for table in ("portal_plans", "portal_contracts", "portal_services"):
+        columns = {column["name"] for column in inspect(connection).get_columns(table)}
+        if "cpu_limit_percent" not in columns:
+            connection.execute(text(
+                f"ALTER TABLE {table} ADD COLUMN cpu_limit_percent INTEGER NOT NULL DEFAULT 100"
+            ))
+
+
 MIGRATIONS: tuple[tuple[int, Callable[[Connection], None]], ...] = (
     (2, add_support_tables),
     (3, add_extra_contract_capacity),
+    (4, add_cpu_limits),
 )
