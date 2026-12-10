@@ -3,6 +3,7 @@ import os
 import re
 import tempfile
 import unittest
+from datetime import timedelta
 from urllib.parse import parse_qs, urlparse
 from unittest.mock import Mock, patch
 
@@ -16,7 +17,7 @@ from fastapi.testclient import TestClient
 
 from app.database import Base, SessionLocal, engine
 from app.main import app
-from app.models import SchemaVersion
+from app.models import Contract, SchemaVersion, utc_now
 
 
 class CommercePortalTests(unittest.TestCase):
@@ -121,6 +122,27 @@ class CommercePortalTests(unittest.TestCase):
         audit = self.client.get("/api/admin/audit")
         self.assertEqual(audit.status_code, 200)
         self.assertTrue(any(event["action"] == "contract.status" for event in audit.json()))
+
+    def test_expired_suspended_contract_cannot_be_reactivated(self) -> None:
+        self.login_admin()
+        plan = self.create_plan()
+        self.client.post("/api/auth/logout")
+        self.register_customer("expired-contract@example.com", "Expired Contract", "expired-contract-password")
+        contract = self.client.post("/api/contracts", json={"plan_id": plan["id"]}).json()
+        self.client.post("/api/auth/logout")
+        self.login_admin()
+        activated = self.client.patch(f"/api/admin/contracts/{contract['id']}", json={"status": "active"})
+        self.assertEqual(activated.status_code, 200, activated.text)
+        suspended = self.client.patch(f"/api/admin/contracts/{contract['id']}", json={"status": "suspended"})
+        self.assertEqual(suspended.status_code, 200, suspended.text)
+
+        with SessionLocal() as db:
+            stored = db.get(Contract, contract["id"])
+            stored.expires_at = utc_now() - timedelta(days=1)
+            db.commit()
+
+        reactivated = self.client.patch(f"/api/admin/contracts/{contract['id']}", json={"status": "active"})
+        self.assertEqual(reactivated.status_code, 409, reactivated.text)
 
     def test_customers_cannot_manage_plans_and_pending_payment_does_not_activate(self) -> None:
         self.login_admin()
