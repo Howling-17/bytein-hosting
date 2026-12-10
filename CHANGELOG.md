@@ -5,7 +5,7 @@ Los cambios funcionales y de infraestructura se registran por versión. Las vers
 ## [2.1.0] - 2026-12-10
 
 ### Seguridad
-- Se valida el origen de todas las solicitudes mutables, incluido el inicio de sesión. Se compara el host de Origin/Referer con el host de la solicitud; se rechazan orígenes ausentes o diferentes.
+- Se valida el origen de todas las solicitudes mutables, incluido el inicio de sesión. Se comparan esquema y host de Origin/Referer con la solicitud; se rechazan orígenes ausentes o diferentes. El proxy inverso debe reenviar el Host público y X-Forwarded-Proto correcto.
 - La cookie de sesión usa `Secure` por defecto; `BYTEIN_COOKIE_SECURE=false` queda reservado para desarrollo local por HTTP.
 
 ### Contratos y cobros
