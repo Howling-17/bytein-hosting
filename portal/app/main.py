@@ -10,6 +10,7 @@ import os
 import re
 import secrets
 import uuid
+from urllib.parse import urlsplit
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -178,6 +179,7 @@ class PlanCreate(BaseModel):
     memory_limit_mib: int = Field(ge=128, le=65_536)
     disk_limit_gib: int = Field(ge=1, le=1_000)
     backup_slots: int = Field(ge=0, le=100)
+    cpu_limit_percent: int = Field(default=100, ge=1, le=6400)
     monthly_price_cents: int = Field(ge=0, le=100_000_000)
     currency: str = Field(default="USD", min_length=3, max_length=3, pattern=r"^[A-Z]{3}$")
     duration_months: int = Field(default=1, ge=1, le=24)
@@ -195,6 +197,7 @@ class PlanUpdate(BaseModel):
     memory_limit_mib: int | None = Field(default=None, ge=128, le=65_536)
     disk_limit_gib: int | None = Field(default=None, ge=1, le=1_000)
     backup_slots: int | None = Field(default=None, ge=0, le=100)
+    cpu_limit_percent: int | None = Field(default=None, ge=1, le=6400)
     monthly_price_cents: int | None = Field(default=None, ge=0, le=100_000_000)
     currency: str | None = Field(default=None, min_length=3, max_length=3, pattern=r"^[A-Z]{3}$")
     duration_months: int | None = Field(default=None, ge=1, le=24)
@@ -344,6 +347,21 @@ app = FastAPI(title="ByteIN Hosting Portal", version="0.1.0", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
+@app.middleware("http")
+async def protect_cookie_authenticated_mutations(request: Request, call_next):
+    if request.method not in {"GET", "HEAD", "OPTIONS", "TRACE"} and request.cookies.get(SESSION_COOKIE):
+        origin = request.headers.get("origin")
+        if origin:
+            source = urlsplit(origin)
+        else:
+            referer = request.headers.get("referer")
+            source = urlsplit(referer) if referer else None
+        request_host = request.headers.get("host", "").lower()
+        if source is None or source.scheme not in {"http", "https"} or not source.netloc or source.netloc.lower() != request_host:
+            return Response("Solicitud rechazada: origen no válido.", status_code=403)
+    return await call_next(request)
+
+
 def get_db():
     db = SessionLocal()
     try:
@@ -449,6 +467,7 @@ def serialize_plan(plan: Plan) -> dict:
         "memory_limit_mib": plan.memory_limit_mib,
         "disk_limit_gib": plan.disk_limit_gib,
         "backup_slots": plan.backup_slots,
+        "cpu_limit_percent": plan.cpu_limit_percent,
         "monthly_price_cents": plan.monthly_price_cents,
         "currency": plan.currency,
         "duration_months": plan.duration_months,
@@ -471,6 +490,7 @@ def serialize_contract(db: Session, contract: Contract) -> dict:
         "memory_limit_mib": contract.memory_limit_mib,
         "disk_limit_gib": contract.disk_limit_gib,
         "backup_slots": contract.backup_slots,
+        "cpu_limit_percent": contract.cpu_limit_percent,
         "used_services": used_services,
         "available_services": max(0, contract.service_slots + contract.extra_service_slots - used_services),
         "payment_proof": serialize_payment_proof(latest_proof) if latest_proof else None,
@@ -525,6 +545,7 @@ def serialize_hosted_service(db: Session, service: HostedService) -> dict:
         "memory_limit_mib": service.memory_limit_mib,
         "disk_limit_gib": service.disk_limit_gib,
         "backup_slots": service.backup_slots,
+        "cpu_limit_percent": service.cpu_limit_percent,
         "status": service.status,
         "provisioning_error": service.provisioning_error,
         "pterodactyl_url": service.pterodactyl_url,
@@ -676,6 +697,7 @@ def provision_hosted_service(db: Session, user: User, service: HostedService) ->
             memory_mib=service.memory_limit_mib,
             disk_gib=service.disk_limit_gib,
             backup_slots=service.backup_slots,
+            cpu_percent=service.cpu_limit_percent,
         )
     except PterodactylError as error:
         service.status = "provisioning_failed"
@@ -909,6 +931,7 @@ def request_contract(payload: ContractRequest, db: Database, user: CurrentUser) 
         memory_limit_mib=plan.memory_limit_mib,
         disk_limit_gib=plan.disk_limit_gib,
         backup_slots=plan.backup_slots,
+        cpu_limit_percent=plan.cpu_limit_percent,
         status="pending",
         payment_status="pending",
         amount_cents=plan.monthly_price_cents * plan.duration_months,
@@ -1097,6 +1120,7 @@ def create_hosted_service(payload: HostedServiceCreate, db: Database, user: Curr
         memory_limit_mib=contract.memory_limit_mib,
         disk_limit_gib=contract.disk_limit_gib,
         backup_slots=contract.backup_slots,
+        cpu_limit_percent=contract.cpu_limit_percent,
     )
     db.add(service)
     db.flush()
@@ -1479,9 +1503,8 @@ def update_contract_status(contract_id: str, payload: ContractStatusUpdate, db: 
     next_status = payload.status
     if contract.status in {"cancelled", "expired"} and next_status != contract.status:
         raise HTTPException(status_code=409, detail="Los contratos cancelados o vencidos son históricos; crea un ciclo nuevo.")
-    if next_status == "active":
-        if contract.status == "cancelled":
-            raise HTTPException(status_code=409, detail="Un contrato cancelado no se puede reactivar.")
+    previous_status = contract.status
+    if next_status == "active" and previous_status == "pending":
         now = utc_now()
         contract.starts_at = now
         contract.expires_at = add_calendar_months(now, contract.duration_months)
@@ -1494,9 +1517,13 @@ def update_contract_status(contract_id: str, payload: ContractStatusUpdate, db: 
             proof.reviewed_by = admin.id
             proof.reviewed_at = now
             proof.review_note = "Pago confirmado desde la administración de contratos."
-    if next_status in {"suspended", "cancelled", "expired"} and contract.status != next_status:
+    elif next_status == "active" and previous_status == "suspended":
+        if contract.expires_at is not None and as_utc(contract.expires_at) <= utc_now():
+            raise HTTPException(status_code=409, detail="El período contratado ya venció. Debe registrarse un nuevo ciclo antes de reactivar.")
+        # Reactivation resumes the paid period; it does not grant a fresh billing cycle.
+    if next_status in {"suspended", "cancelled", "expired"} and previous_status != next_status:
         sync_contract_servers(db, contract, suspended=True)
-    elif next_status == "active" and contract.status == "suspended":
+    elif next_status == "active" and previous_status == "suspended":
         sync_contract_servers(db, contract, suspended=False)
     contract.status = next_status
     contract.reviewed_by = admin.id
