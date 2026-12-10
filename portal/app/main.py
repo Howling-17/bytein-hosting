@@ -349,7 +349,7 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 @app.middleware("http")
 async def protect_cookie_authenticated_mutations(request: Request, call_next):
-    if request.method not in {"GET", "HEAD", "OPTIONS", "TRACE"} and request.cookies.get(SESSION_COOKIE):
+    if request.method not in {"GET", "HEAD", "OPTIONS", "TRACE"}:
         origin = request.headers.get("origin")
         if origin:
             source = urlsplit(origin)
@@ -420,7 +420,7 @@ def create_session(db: Session, user: User, response: Response) -> None:
         token,
         max_age=int(SESSION_TTL.total_seconds()),
         httponly=True,
-        secure=os.getenv("BYTEIN_COOKIE_SECURE", "false").lower() == "true",
+        secure=os.getenv("BYTEIN_COOKIE_SECURE", "true").lower() == "true",
         samesite="lax",
         path="/",
     )
@@ -1518,7 +1518,7 @@ def update_contract_status(contract_id: str, payload: ContractStatusUpdate, db: 
             proof.reviewed_at = now
             proof.review_note = "Pago confirmado desde la administración de contratos."
     elif next_status == "active" and previous_status == "suspended":
-        if contract.expires_at is not None and as_utc(contract.expires_at) <= utc_now():
+        if contract.expires_at is None or as_utc(contract.expires_at) <= utc_now():
             raise HTTPException(status_code=409, detail="El período contratado ya venció. Debe registrarse un nuevo ciclo antes de reactivar.")
         # Reactivation resumes the paid period; it does not grant a fresh billing cycle.
     if next_status in {"suspended", "cancelled", "expired"} and previous_status != next_status:
