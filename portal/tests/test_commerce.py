@@ -22,7 +22,7 @@ from app.models import SchemaVersion
 class CommercePortalTests(unittest.TestCase):
     def setUp(self) -> None:
         Base.metadata.drop_all(bind=engine)
-        self.client = TestClient(app)
+        self.client = TestClient(app, headers={"Origin": "http://testserver"})
         self.client.__enter__()
 
     def tearDown(self) -> None:
@@ -45,6 +45,7 @@ class CommercePortalTests(unittest.TestCase):
             "memory_limit_mib": 1024,
             "disk_limit_gib": 5,
             "backup_slots": 2,
+            "cpu_limit_percent": 350,
             "monthly_price_cents": 1250,
             "currency": "USD",
             "duration_months": 3,
@@ -105,8 +106,17 @@ class CommercePortalTests(unittest.TestCase):
         approval = self.client.patch(f"/api/admin/contracts/{contract['id']}", json={"status": "active"})
         self.assertEqual(approval.status_code, 200, approval.text)
         self.assertEqual(approval.json()["payment_status"], "paid")
+        self.assertEqual(approval.json()["cpu_limit_percent"], 350)
         self.assertIsNotNone(approval.json()["starts_at"])
         self.assertIsNotNone(approval.json()["expires_at"])
+        original_start = approval.json()["starts_at"]
+        original_expiry = approval.json()["expires_at"]
+        suspended = self.client.patch(f"/api/admin/contracts/{contract['id']}", json={"status": "suspended"})
+        self.assertEqual(suspended.status_code, 200, suspended.text)
+        reactivated = self.client.patch(f"/api/admin/contracts/{contract['id']}", json={"status": "active"})
+        self.assertEqual(reactivated.status_code, 200, reactivated.text)
+        self.assertEqual(reactivated.json()["starts_at"], original_start)
+        self.assertEqual(reactivated.json()["expires_at"], original_expiry)
 
         audit = self.client.get("/api/admin/audit")
         self.assertEqual(audit.status_code, 200)
@@ -131,7 +141,7 @@ class CommercePortalTests(unittest.TestCase):
     def test_schema_baseline_is_versioned(self) -> None:
         with SessionLocal() as db:
             version = db.query(SchemaVersion.version).order_by(SchemaVersion.version.desc()).limit(1).scalar()
-        self.assertEqual(version, 3)
+        self.assertEqual(version, 4)
 
     def test_unverified_customers_cannot_login_and_can_resend_verification(self) -> None:
         with patch("app.main.send_portal_email") as send_email:
@@ -347,6 +357,7 @@ class CommercePortalTests(unittest.TestCase):
             memory_mib=1024,
             disk_gib=5,
             backup_slots=2,
+            cpu_percent=350,
         )
         customer_contract = self.client.get("/api/contracts").json()[0]
         self.assertEqual(customer_contract["used_services"], 1)
