@@ -1,0 +1,31 @@
+{
+  "_comment": "ByteIN Hosting Node.js bot egg. Upload project files after provisioning the server.",
+  "meta": {
+    "version": "PTDL_v2",
+    "update_url": null
+  },
+  "exported_at": "2026-10-10T00:00:00+00:00",
+  "name": "ByteIN Node.js Bot",
+  "author": "hosting@bytein.local",
+  "description": "Node.js bot runtime for ByteIN Hosting. Project archives must include package.json with a start script.",
+  "features": null,
+  "docker_images": {
+    "Node.js 22 (ByteIN runtime)": "bytein/yolks:nodejs_22"
+  },
+  "file_denylist": [],
+  "startup": "if [ ! -f package.json ]; then echo 'Upload a project containing package.json'; exit 1; fi; if [ -f package-lock.json ]; then HASH=$(sha256sum package.json package-lock.json | sha256sum | cut -d ' ' -f1); if [ ! -f node_modules/.bytein-deps-hash ] || [ \"$(cat node_modules/.bytein-deps-hash)\" != \"$HASH\" ]; then npm ci --omit=dev && mkdir -p node_modules && echo \"$HASH\" > node_modules/.bytein-deps-hash || exit 1; fi; else HASH=$(sha256sum package.json | cut -d ' ' -f1); if [ ! -f node_modules/.bytein-deps-hash ] || [ \"$(cat node_modules/.bytein-deps-hash)\" != \"$HASH\" ]; then npm install --omit=dev && mkdir -p node_modules && echo \"$HASH\" > node_modules/.bytein-deps-hash || exit 1; fi; fi; exec npm start",
+  "config": {
+    "files": "{}",
+    "startup": "{\"done\":[]}",
+    "logs": "{}",
+    "stop": "^C"
+  },
+  "scripts": {
+    "installation": {
+      "script": "#!/bin/ash\nmkdir -p /mnt/server\necho 'ByteIN Node.js server prepared; upload the project files to continue.'",
+      "container": "ghcr.io/pterodactyl/installers:alpine",
+      "entrypoint": "ash"
+    }
+  },
+  "variables": []
+}

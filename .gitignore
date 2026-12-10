@@ -1,0 +1,10 @@
+.env
+!.env.example
+__pycache__/
+*.py[cod]
+.DS_Store
+Thumbs.db
+portal-data/
+# Metadatos de los clones upstream de Pterodactyl (no se suben).
+panel/.git-upstream/
+wings/.git-upstream/

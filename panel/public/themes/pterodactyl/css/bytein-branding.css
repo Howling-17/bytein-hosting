@@ -1,0 +1,45 @@
+/* ByteIN Hosting brand layer over the upstream Pterodactyl admin theme. */
+.skin-blue .main-header .navbar,
+.skin-blue .main-header .logo {
+    background-color: #0b1320;
+}
+
+.skin-blue .main-header .logo {
+    color: #edf4ff;
+    font-weight: 700;
+}
+
+.skin-blue .main-header .logo:hover,
+.skin-blue .main-header .navbar .sidebar-toggle:hover {
+    background-color: #14243a;
+    color: #ffffff;
+}
+
+.skin-blue .main-header .navbar .sidebar-toggle {
+    color: #c8d7e9;
+}
+
+.skin-blue .main-sidebar {
+    background-color: #0a111e;
+}
+
+.skin-blue .sidebar-menu > li.active > a {
+    border-left-color: #46a8ff;
+    background-color: #14243a;
+}
+
+.skin-blue .sidebar-menu > li > a:hover {
+    background-color: #101d2e;
+}
+
+.btn-primary,
+.btn-primary:focus {
+    border-color: #278fe4;
+    background-color: #359fee;
+}
+
+.btn-primary:hover,
+.btn-primary:active {
+    border-color: #197ccf;
+    background-color: #278fe4;
+}

@@ -1,0 +1,31 @@
+{
+  "_comment": "ByteIN Hosting Python bot egg. Upload main.py or bot.py after provisioning the server.",
+  "meta": {
+    "version": "PTDL_v2",
+    "update_url": null
+  },
+  "exported_at": "2026-10-10T00:00:00+00:00",
+  "name": "ByteIN Python Bot",
+  "author": "hosting@bytein.local",
+  "description": "Python bot runtime for ByteIN Hosting. Supports main.py or bot.py and an optional requirements.txt.",
+  "features": null,
+  "docker_images": {
+    "Python 3.12 (ByteIN runtime)": "bytein/yolks:python_3.12"
+  },
+  "file_denylist": [],
+  "startup": "if [ -f requirements.txt ]; then HASH=$(sha256sum requirements.txt | cut -d ' ' -f1); if [ ! -x .venv/bin/python ] || [ ! -f .venv/.bytein-requirements-hash ] || [ \"$(cat .venv/.bytein-requirements-hash)\" != \"$HASH\" ]; then python -m venv .venv && .venv/bin/pip install --disable-pip-version-check --no-cache-dir -r requirements.txt && echo \"$HASH\" > .venv/.bytein-requirements-hash || exit 1; fi; PYTHON=.venv/bin/python; else PYTHON=python; fi; if [ -f main.py ]; then exec \"$PYTHON\" main.py; elif [ -f bot.py ]; then exec \"$PYTHON\" bot.py; else echo 'Upload main.py or bot.py to start this server'; exit 1; fi",
+  "config": {
+    "files": "{}",
+    "startup": "{\"done\":[]}",
+    "logs": "{}",
+    "stop": "^C"
+  },
+  "scripts": {
+    "installation": {
+      "script": "#!/bin/ash\nmkdir -p /mnt/server\necho 'ByteIN Python server prepared; upload the project files to continue.'",
+      "container": "ghcr.io/pterodactyl/installers:alpine",
+      "entrypoint": "ash"
+    }
+  },
+  "variables": []
+}

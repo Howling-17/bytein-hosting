@@ -1,0 +1,180 @@
+name: bytein-hosting
+
+x-database-credentials: &database-credentials
+  MARIADB_DATABASE: panel
+  MARIADB_USER: pterodactyl
+  MARIADB_PASSWORD: ${PTERODACTYL_DB_PASSWORD:-local-only-change-this-db-password}
+  MARIADB_ROOT_PASSWORD: ${PTERODACTYL_DB_ROOT_PASSWORD:-local-only-change-this-root-password}
+
+services:
+  database:
+    image: mariadb:11
+    restart: unless-stopped
+    command: --default-authentication-plugin=mysql_native_password
+    environment: *database-credentials
+    volumes:
+      - pterodactyl_database:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  cache:
+    image: redis:7-alpine
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  mailpit:
+    image: axllent/mailpit:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8026:8025"
+    environment:
+      MP_SMTP_FORWARD_TO: ${MAILPIT_FORWARD_TO:-}
+      MP_SMTP_FORWARD_HOST: ${MAILPIT_FORWARD_HOST:-}
+      MP_SMTP_FORWARD_PORT: ${MAILPIT_FORWARD_PORT:-587}
+      MP_SMTP_FORWARD_STARTTLS: ${MAILPIT_FORWARD_STARTTLS:-true}
+      MP_SMTP_FORWARD_TLS: ${MAILPIT_FORWARD_TLS:-false}
+      MP_SMTP_FORWARD_AUTH: ${MAILPIT_FORWARD_AUTH:-login}
+      MP_SMTP_FORWARD_USERNAME: ${MAILPIT_FORWARD_USERNAME:-}
+      MP_SMTP_FORWARD_PASSWORD: ${MAILPIT_FORWARD_PASSWORD:-}
+      MP_SMTP_FORWARD_OVERRIDE_FROM: ${MAILPIT_FORWARD_OVERRIDE_FROM:-}
+      MP_SMTP_FORWARD_RETURN_PATH: ${MAILPIT_FORWARD_RETURN_PATH:-}
+      MP_SMTP_RELAY_HOST: ${MAILPIT_RELAY_HOST:-}
+      MP_SMTP_RELAY_PORT: ${MAILPIT_RELAY_PORT:-587}
+      MP_SMTP_RELAY_STARTTLS: ${MAILPIT_RELAY_STARTTLS:-true}
+      MP_SMTP_RELAY_TLS: ${MAILPIT_RELAY_TLS:-false}
+      MP_SMTP_RELAY_AUTH: ${MAILPIT_RELAY_AUTH:-login}
+      MP_SMTP_RELAY_USERNAME: ${MAILPIT_RELAY_USERNAME:-}
+      MP_SMTP_RELAY_PASSWORD: ${MAILPIT_RELAY_PASSWORD:-}
+      MP_SMTP_RELAY_OVERRIDE_FROM: ${MAILPIT_RELAY_OVERRIDE_FROM:-}
+      MP_SMTP_RELAY_RETURN_PATH: ${MAILPIT_RELAY_RETURN_PATH:-}
+      MP_SMTP_RELAY_ALL: ${MAILPIT_SMTP_RELAY_ALL:-false}
+
+  panel:
+    image: bytein-hosting-panel:local
+    build:
+      context: ./panel
+    restart: unless-stopped
+    depends_on:
+      database:
+        condition: service_healthy
+      cache:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+    ports:
+      - "127.0.0.1:8081:80"
+    environment:
+      APP_ENV: production
+      APP_DEBUG: "false"
+      APP_NAME: ByteIN Hosting
+      APP_URL: ${PTERODACTYL_APP_URL:-http://localhost:8081}
+      APP_TIMEZONE: ${PTERODACTYL_TIMEZONE:-UTC}
+      APP_SERVICE_AUTHOR: ${PTERODACTYL_MAIL_FROM:-no-reply@bytein.local}
+      APP_ENVIRONMENT_ONLY: "false"
+      DB_HOST: database
+      DB_PORT: "3306"
+      DB_DATABASE: panel
+      DB_USERNAME: pterodactyl
+      DB_PASSWORD: ${PTERODACTYL_DB_PASSWORD:-local-only-change-this-db-password}
+      CACHE_STORE: redis
+      SESSION_DRIVER: redis
+      QUEUE_CONNECTION: redis
+      REDIS_HOST: cache
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: "null"
+      MAIL_MAILER: smtp
+      MAIL_HOST: ${PTERODACTYL_SMTP_HOST:-mailpit}
+      MAIL_PORT: ${PTERODACTYL_SMTP_PORT:-1025}
+      MAIL_USERNAME: ${PTERODACTYL_SMTP_USERNAME:-}
+      MAIL_PASSWORD: ${PTERODACTYL_SMTP_PASSWORD:-}
+      MAIL_ENCRYPTION: ${PTERODACTYL_SMTP_ENCRYPTION:-null}
+      MAIL_FROM_ADDRESS: ${PTERODACTYL_MAIL_FROM:-no-reply@bytein.local}
+      MAIL_FROM_NAME: ByteIN Hosting
+      HASHIDS_LENGTH: "8"
+    volumes:
+      - pterodactyl_var:/app/var
+      - pterodactyl_nginx:/etc/nginx/http.d
+      - pterodactyl_certs:/etc/letsencrypt
+      - pterodactyl_logs:/app/storage/logs
+
+  portal-database:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${BYTEIN_PORTAL_DB_NAME:-bytein_hosting}
+      POSTGRES_USER: ${BYTEIN_PORTAL_DB_USER:-bytein_hosting}
+      POSTGRES_PASSWORD: ${BYTEIN_PORTAL_DB_PASSWORD:-local-only-change-this-portal-db-password}
+    volumes:
+      - portal_database:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${BYTEIN_PORTAL_DB_USER:-bytein_hosting} -d ${BYTEIN_PORTAL_DB_NAME:-bytein_hosting}"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  portal:
+    image: bytein-hosting-portal:local
+    build:
+      context: ./portal
+    restart: unless-stopped
+    depends_on:
+      portal-database:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8090:8090"
+    volumes:
+      - type: bind
+        source: ${BYTEIN_PORTAL_HOST_DATA_PATH:-./portal-data}
+        target: /data
+        bind:
+          create_host_path: true
+    environment:
+      PORTAL_DB_HOST: portal-database
+      PORTAL_DB_PORT: "5432"
+      PORTAL_DB_NAME: ${BYTEIN_PORTAL_DB_NAME:-bytein_hosting}
+      PORTAL_DB_USER: ${BYTEIN_PORTAL_DB_USER:-bytein_hosting}
+      PORTAL_DB_PASSWORD: ${BYTEIN_PORTAL_DB_PASSWORD:-local-only-change-this-portal-db-password}
+      BYTEIN_BOOTSTRAP_ADMIN_EMAIL: ${BYTEIN_BOOTSTRAP_ADMIN_EMAIL:-admin@bytein.local}
+      BYTEIN_BOOTSTRAP_ADMIN_PASSWORD: ${BYTEIN_BOOTSTRAP_ADMIN_PASSWORD:-local-only-change-this-admin-password}
+      BYTEIN_COOKIE_SECURE: ${BYTEIN_COOKIE_SECURE:-false}
+      BYTEIN_PAYMENT_INSTRUCTIONS: ${BYTEIN_PAYMENT_INSTRUCTIONS:-}
+      BYTEIN_PORTAL_DATA_DIR: /data
+      BYTEIN_PAYMENT_PROOF_MAX_BYTES: ${BYTEIN_PAYMENT_PROOF_MAX_BYTES:-5242880}
+      BYTEIN_PORTAL_FILE_UPLOAD_MAX_BYTES: ${BYTEIN_PORTAL_FILE_UPLOAD_MAX_BYTES:-104857600}
+      BYTEIN_PORTAL_BASE_URL: ${BYTEIN_PORTAL_BASE_URL:-http://localhost:8090}
+      BYTEIN_SMTP_HOST: ${BYTEIN_SMTP_HOST:-mailpit}
+      BYTEIN_SMTP_PORT: ${BYTEIN_SMTP_PORT:-1025}
+      BYTEIN_SMTP_FROM: ${BYTEIN_SMTP_FROM:-no-reply@bytein.local}
+      BYTEIN_SMTP_USERNAME: ${BYTEIN_SMTP_USERNAME:-}
+      BYTEIN_SMTP_PASSWORD: ${BYTEIN_SMTP_PASSWORD:-}
+      BYTEIN_SMTP_STARTTLS: ${BYTEIN_SMTP_STARTTLS:-false}
+      BYTEIN_PTERODACTYL_APPLICATION_API_KEY: ${BYTEIN_PTERODACTYL_APPLICATION_API_KEY:-}
+      BYTEIN_PTERODACTYL_CLIENT_API_KEY: ${BYTEIN_PTERODACTYL_CLIENT_API_KEY:-}
+      BYTEIN_PTERODACTYL_INTERNAL_URL: ${BYTEIN_PTERODACTYL_INTERNAL_URL:-http://panel}
+      BYTEIN_PTERODACTYL_PUBLIC_URL: ${BYTEIN_PTERODACTYL_PUBLIC_URL:-http://localhost:8081}
+      BYTEIN_PTERODACTYL_LOCATION_ID: ${BYTEIN_PTERODACTYL_LOCATION_ID:-}
+      BYTEIN_PTERODACTYL_NEST_ID: ${BYTEIN_PTERODACTYL_NEST_ID:-}
+      BYTEIN_PTERODACTYL_NODEJS_EGG_ID: ${BYTEIN_PTERODACTYL_NODEJS_EGG_ID:-}
+      BYTEIN_PTERODACTYL_PYTHON_EGG_ID: ${BYTEIN_PTERODACTYL_PYTHON_EGG_ID:-}
+      BYTEIN_PTERODACTYL_CPU_PERCENT: ${BYTEIN_PTERODACTYL_CPU_PERCENT:-100}
+      BYTEIN_PTERODACTYL_IO_WEIGHT: ${BYTEIN_PTERODACTYL_IO_WEIGHT:-500}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/api/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pterodactyl_database:
+  portal_database:
+  pterodactyl_var:
+  pterodactyl_nginx:
+  pterodactyl_certs:
+  pterodactyl_logs:
