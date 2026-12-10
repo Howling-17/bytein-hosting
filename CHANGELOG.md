@@ -5,13 +5,13 @@ Los cambios funcionales y de infraestructura se registran por versión. Las vers
 ## [2.1.0] - 2026-12-10
 
 ### Seguridad
-- Se añade validación de origen para solicitudes mutables que llegan con la cookie de sesión del portal. Se compara el host de Origin/Referer con el host de la solicitud; se rechazan orígenes ausentes o diferentes.
-- Se documenta que `BYTEIN_COOKIE_SECURE=true` debe utilizarse en producción detrás de HTTPS. El valor `false` queda reservado para desarrollo local por HTTP.
+- Se valida el origen de todas las solicitudes mutables, incluido el inicio de sesión. Se compara el host de Origin/Referer con el host de la solicitud; se rechazan orígenes ausentes o diferentes.
+- La cookie de sesión usa `Secure` por defecto; `BYTEIN_COOKIE_SECURE=false` queda reservado para desarrollo local por HTTP.
 
 ### Contratos y cobros
 - Confirmar un contrato pendiente inicia su primer ciclo y registra la fecha de vencimiento.
 - Reactivar un contrato suspendido conserva las fechas del ciclo pagado; no regala un nuevo período.
-- Un contrato suspendido cuyo período ya venció no puede reactivarse; debe crearse un nuevo ciclo.
+- Un contrato suspendido sin fecha de vencimiento o cuyo período ya venció no puede reactivarse; debe crearse un nuevo ciclo.
 
 ### Recursos y aprovisionamiento
 - Se incorpora el límite de CPU por servicio en los planes comerciales.
