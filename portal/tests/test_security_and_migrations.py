@@ -5,7 +5,7 @@ from sqlalchemy import create_engine, text
 from starlette.requests import Request
 from starlette.responses import Response
 
-from app.main import protect_cookie_authenticated_mutations
+from app.main import protect_mutating_requests_origin
 from app.migrations import add_cpu_limits
 
 
@@ -29,7 +29,7 @@ class OriginProtectionTests(unittest.TestCase):
         async def call_next(_: Request) -> Response:
             return Response("ok", status_code=200)
 
-        return asyncio.run(protect_cookie_authenticated_mutations(request, call_next))
+        return asyncio.run(protect_mutating_requests_origin(request, call_next))
 
     def test_allows_same_origin_login_without_existing_session_cookie(self) -> None:
         request = self.request("POST", [
@@ -42,6 +42,13 @@ class OriginProtectionTests(unittest.TestCase):
         request = self.request("POST", [
             (b"host", b"portal.example.test"),
             (b"origin", b"https://attacker.example"),
+        ])
+        self.assertEqual(self.run_middleware(request).status_code, 403)
+
+    def test_rejects_cross_scheme_origin_even_when_host_matches(self) -> None:
+        request = self.request("POST", [
+            (b"host", b"portal.example.test"),
+            (b"origin", b"http://portal.example.test"),
         ])
         self.assertEqual(self.run_middleware(request).status_code, 403)
 
