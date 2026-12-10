@@ -23,7 +23,12 @@ Los cambios funcionales y de infraestructura se registran por versión. Las vers
 - La migración de esquema v4 agrega `cpu_limit_percent` a planes, contratos y servicios existentes con valor inicial de 100%.
 - Se amplía la prueba de aprovisionamiento para verificar que el límite de CPU configurado llega a Pterodactyl.
 
-### Pendiente de validar antes de producción
-- Ejecutar la suite completa en el entorno de despliegue.
-- Probar login, logout, pagos, suspensión/reactivación y aprovisionamiento con un Panel Pterodactyl de pruebas.
-- Configurar `BYTEIN_COOKIE_SECURE=true` en el entorno HTTPS de producción.
+### Validación automatizada
+- GitHub Actions Portal CI aprobó las 28 pruebas unitarias con Python 3.12.
+- Se validó la sintaxis de `portal/app/static/portal.js` con `node --check`.
+- Las pruebas cubren origen, migración v4, ciclo y expiración de contratos, y aplicación del límite de CPU.
+
+### Pendiente antes de producción
+- Probar login, pagos, suspensión/reactivación y aprovisionamiento contra un Panel/Wings de pruebas.
+- Validar la migración sobre una copia de la base de datos real.
+- Configurar `BYTEIN_COOKIE_SECURE=true` y verificar que el proxy TLS sobrescriba `Host` y `X-Forwarded-Proto`.
