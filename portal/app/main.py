@@ -348,7 +348,7 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
 @app.middleware("http")
-async def protect_cookie_authenticated_mutations(request: Request, call_next):
+async def protect_mutating_requests_origin(request: Request, call_next):
     if request.method not in {"GET", "HEAD", "OPTIONS", "TRACE"}:
         origin = request.headers.get("origin")
         if origin:
@@ -357,7 +357,15 @@ async def protect_cookie_authenticated_mutations(request: Request, call_next):
             referer = request.headers.get("referer")
             source = urlsplit(referer) if referer else None
         request_host = request.headers.get("host", "").lower()
-        if source is None or source.scheme not in {"http", "https"} or not source.netloc or source.netloc.lower() != request_host:
+        forwarded_proto = request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
+        request_scheme = forwarded_proto or request.url.scheme.lower()
+        if (
+            source is None
+            or source.scheme.lower() != request_scheme
+            or source.scheme not in {"http", "https"}
+            or not source.netloc
+            or source.netloc.lower() != request_host
+        ):
             return Response("Solicitud rechazada: origen no válido.", status_code=403)
     return await call_next(request)
 
