@@ -1,8 +1,8 @@
-# ByteIN Hosting 2.0
+# ByteIN Hosting 2.1.0
 
 Segunda versión de ByteIN Hosting, basada en Pterodactyl/Wings. Tiene su propio repositorio, Compose, configuración y datos; no depende en ejecución de ByteIN Hosting 1.0.
 
-## Componentes
+## Versionado y cambios\n\nLa versión actual está en `VERSION`. El historial de cambios de cada versión se mantiene en [`CHANGELOG.md`](CHANGELOG.md). Esta rama prepara la versión 2.1.0; revisa y prueba los cambios antes de desplegarla.\n\n## Componentes
 
 - Panel upstream de Pterodactyl `v1.15.1`, personalizado con marca ByteIN.
 - Wings `v1.13.3` como daemon de nodos; se instala en un host Linux separado.
@@ -30,11 +30,11 @@ Para guardar los comprobantes subidos en otro disco, configura `BYTEIN_PORTAL_HO
 
 ## Flujo comercial disponible
 
-1. La administración crea y publica planes con plazas, RAM, disco, backups, precio y duración.
+1. La administración crea y publica planes con plazas, RAM, disco, CPU por servicio, backups, precio y duración.
 2. El cliente crea una cuenta, verifica su correo desde el enlace enviado y solicita un plan; el portal congela los detalles y el total del ciclo en un contrato independiente.
 3. La solicitud queda pendiente. El cliente sube un comprobante PDF/PNG/JPEG y el equipo puede revisarlo en el portal; `BYTEIN_PAYMENT_INSTRUCTIONS` muestra cómo pagar.
 4. La administración confirma el pago desde el portal; el contrato pasa a activo, obtiene fechas y queda auditado. El cliente puede descargar su recibo HTML.
-5. El cliente crea servicios dentro de las plazas activas; ByteIN Hosting aprovisiona usuarios y servidores Node.js/Python en su propio Panel Pterodactyl con los recursos del contrato.
+5. El cliente crea servicios dentro de las plazas activas; ByteIN Hosting aprovisiona usuarios y servidores Node.js/Python en su propio Panel Pterodactyl con los recursos del contrato, incluido el límite de CPU.
 
 La aprobación del contrato no crea servidores por sí sola: el cliente los crea desde el portal, hasta el límite de plazas. El aprovisionamiento necesita `BYTEIN_PTERODACTYL_APPLICATION_API_KEY`, `BYTEIN_PTERODACTYL_LOCATION_ID`, `BYTEIN_PTERODACTYL_NEST_ID` y los IDs de Eggs. Sin esos valores, el comercio funciona y la creación de servidores permanece deshabilitada. Las cuentas del portal y Pterodactyl son independientes; el Panel envía un correo de restablecimiento para definir la contraseña de Pterodactyl. Al eliminar un servicio se borran el servidor y sus datos en Pterodactyl y se libera la plaza del contrato. Los recibos HTML confirman el pago registrado; no son una factura fiscal.
 
