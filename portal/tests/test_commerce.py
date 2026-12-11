@@ -1,8 +1,10 @@
+import gc
 import shutil
 import os
 import re
 import tempfile
 import unittest
+import warnings
 from datetime import timedelta
 from urllib.parse import parse_qs, urlparse
 from unittest.mock import Mock, patch
@@ -19,6 +21,27 @@ from fastapi.testclient import TestClient
 from app.database import Base, SessionLocal, engine
 from app.main import app
 from app.models import Contract, SchemaVersion, utc_now
+from app.pterodactyl import PterodactylError
+
+
+class _FakeWingsCaptura:
+    """Fake de Wings que lee realmente el spool recibido (integridad)."""
+
+    def __init__(self) -> None:
+        self.recibidos: list[dict] = []
+
+    def upload_file(self, identifier, filename, file_obj, directory, content_type=None) -> None:
+        file_obj.seek(0)
+        data = file_obj.read()
+        self.recibidos.append({
+            "identifier": identifier,
+            "filename": filename,
+            "data": data,
+            "directory": directory,
+        })
+
+    def close(self) -> None:
+        pass
 
 
 class CommercePortalTests(unittest.TestCase):
@@ -448,6 +471,499 @@ class CommercePortalTests(unittest.TestCase):
         remaining_contract = self.client.get("/api/contracts").json()[0]
         self.assertEqual(remaining_contract["used_services"], 0)
         self.assertEqual(remaining_contract["available_services"], 3)
+
+    def _crear_servicio_listo_para_subida(self) -> dict:
+        self.login_admin()
+        plan = self.create_plan()
+        self.client.post("/api/auth/logout")
+        self.register_customer("upload-customer@example.com", "Upload Customer", "customer-password-123")
+        contract = self.client.post("/api/contracts", json={"plan_id": plan["id"]}).json()
+        self.client.post("/api/auth/logout")
+        self.login_admin()
+        approved = self.client.patch(f"/api/admin/contracts/{contract['id']}", json={"status": "active"})
+        self.assertEqual(approved.status_code, 200, approved.text)
+        self.client.post("/api/auth/logout")
+        self.client.post("/api/auth/login", json={"email": "upload-customer@example.com", "password": "customer-password-123"})
+
+        pterodactyl = Mock()
+        pterodactyl.ensure_user.return_value = 17
+        pterodactyl.ensure_server.return_value = {
+            "server_id": 91,
+            "identifier": "node91",
+            "url": "http://localhost:8081/server/node91",
+        }
+        payload = {"contract_id": contract["id"], "name": "Bot de subida", "runtime": "node"}
+        with patch("app.main.pterodactyl_client_or_503", return_value=pterodactyl):
+            created = self.client.post("/api/services", json=payload)
+        self.assertEqual(created.status_code, 201, created.text)
+        self.assertEqual(created.json()["status"], "ready")
+        return created.json()
+
+    def test_upload_acumulado_rechaza_sin_subir_ninguno_y_luego_acepta(self) -> None:
+        service = self._crear_servicio_listo_para_subida()
+        fake_client = Mock()
+        env_limits = {
+            "BYTEIN_PORTAL_FILE_UPLOAD_MAX_BYTES": "100",
+            "BYTEIN_PORTAL_FILE_UPLOAD_TOTAL_MAX_BYTES": "150",
+        }
+
+        with patch("app.main.make_pterodactyl_client_api", return_value=fake_client), \
+                patch.dict(os.environ, env_limits):
+            rejected = self.client.post(
+                f"/api/services/{service['id']}/upload",
+                data={"directory": "/"},
+                files=[("files", ("a.txt", b"x" * 100)), ("files", ("b.txt", b"y" * 100))],
+            )
+        self.assertEqual(rejected.status_code, 413, rejected.text)
+        fake_client.upload_file.assert_not_called()
+
+        with patch("app.main.make_pterodactyl_client_api", return_value=fake_client), \
+                patch.dict(os.environ, env_limits):
+            accepted = self.client.post(
+                f"/api/services/{service['id']}/upload",
+                data={"directory": "/"},
+                files=[("files", ("a.txt", b"x" * 60)), ("files", ("b.txt", b"y" * 60))],
+            )
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+        self.assertEqual(fake_client.upload_file.call_count, 2)
+
+    def test_upload_env_malformado_devuelve_503_sin_subir(self) -> None:
+        service = self._crear_servicio_listo_para_subida()
+        fake_client = Mock()
+
+        with patch("app.main.make_pterodactyl_client_api", return_value=fake_client), \
+                patch.dict(os.environ, {"BYTEIN_PORTAL_FILE_UPLOAD_MAX_BYTES": "abc"}):
+            response = self.client.post(
+                f"/api/services/{service['id']}/upload",
+                data={"directory": "/"},
+                files=[("files", ("a.txt", b"contenido"))],
+            )
+
+        self.assertEqual(response.status_code, 503, response.text)
+        fake_client.upload_file.assert_not_called()
+
+    def _sin_warnings_spool(self, accion):
+        """Ejecuta una accion y exige que no queden spools sin cerrar (GC)."""
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = accion()
+            gc.collect()
+        spools = [
+            warning for warning in caught
+            if issubclass(warning.category, ResourceWarning) and "SpooledTemporaryFile" in str(warning.message)
+        ]
+        self.assertEqual(spools, [], [str(warning.message) for warning in spools])
+        return result
+
+    def test_upload_chunked_excesivo_devuelve_413_sin_subir(self) -> None:
+        service = self._crear_servicio_listo_para_subida()
+        fake_client = Mock()
+
+        def _chunks():
+            yield b"--XBYTEIN\r\nContent-Disposition: form-data; name=\"directory\"\r\n\r\n/\r\n"
+            yield b"--XBYTEIN\r\nContent-Disposition: form-data; name=\"files\"; filename=\"big.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            for _ in range(18):
+                yield b"x" * (1024 * 1024)
+            yield b"\r\n--XBYTEIN--\r\n"
+
+        with patch("app.main.make_pterodactyl_client_api", return_value=fake_client), \
+                patch.dict(os.environ, {
+                    "BYTEIN_PORTAL_FILE_UPLOAD_MAX_BYTES": "1024",
+                    "BYTEIN_PORTAL_FILE_UPLOAD_TOTAL_MAX_BYTES": "1024",
+                }):
+            response = self._sin_warnings_spool(lambda: self.client.post(
+                f"/api/services/{service['id']}/upload",
+                content=_chunks(),
+                headers={"Content-Type": "multipart/form-data; boundary=XBYTEIN"},
+            ))
+
+        self.assertEqual(response.status_code, 413, response.text)
+        fake_client.upload_file.assert_not_called()
+
+    def test_upload_cuerpo_truncado_no_subir_nada(self) -> None:
+        service = self._crear_servicio_listo_para_subida()
+        fake_client = Mock()
+
+        def _chunks():
+            yield b"--XBYTEIN\r\nContent-Disposition: form-data; name=\"directory\"\r\n\r\n/\r\n"
+            yield b"--XBYTEIN\r\nContent-Disposition: form-data; name=\"files\"; filename=\"big.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            yield b"contenido-parcial-sin-cierre"
+
+        with patch("app.main.make_pterodactyl_client_api", return_value=fake_client):
+            response = self._sin_warnings_spool(lambda: self.client.post(
+                f"/api/services/{service['id']}/upload",
+                content=_chunks(),
+                headers={"Content-Type": "multipart/form-data; boundary=XBYTEIN"},
+            ))
+
+        self.assertIn(response.status_code, (400, 422), response.text)
+        fake_client.upload_file.assert_not_called()
+
+    def _acciones_auditoria(self) -> dict:
+        self.client.post("/api/auth/logout")
+        self.login_admin()
+        events = self.client.get("/api/admin/audit").json()
+        return {event["action"]: event["details"] for event in events}
+
+    def test_upload_limite_individual_queda_auditado(self) -> None:
+        service = self._crear_servicio_listo_para_subida()
+        fake_client = Mock()
+
+        with patch("app.main.make_pterodactyl_client_api", return_value=fake_client), \
+                patch.dict(os.environ, {
+                    "BYTEIN_PORTAL_FILE_UPLOAD_MAX_BYTES": "10",
+                    "BYTEIN_PORTAL_FILE_UPLOAD_TOTAL_MAX_BYTES": "1000",
+                }):
+            response = self.client.post(
+                f"/api/services/{service['id']}/upload",
+                data={"directory": "/"},
+                files=[("files", ("a.txt", b"x" * 20))],
+            )
+
+        self.assertEqual(response.status_code, 413, response.text)
+        fake_client.upload_file.assert_not_called()
+        actions = self._acciones_auditoria()
+        self.assertEqual(actions["service.file.upload.rejected"]["reason"], "per_file_limit")
+
+    def test_upload_error_lectura_queda_auditado(self) -> None:
+        service = self._crear_servicio_listo_para_subida()
+        fake_client = Mock()
+
+        class _SpoolFallo:
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            def write(self, data) -> None:
+                raise OSError("disco lleno")
+
+            def seek(self, *args) -> None:
+                pass
+
+            def read(self, *args) -> bytes:
+                return b""
+
+            def close(self) -> None:
+                pass
+
+        with patch("app.main.make_pterodactyl_client_api", return_value=fake_client), \
+                patch("app.main.tempfile.SpooledTemporaryFile", _SpoolFallo):
+            response = self.client.post(
+                f"/api/services/{service['id']}/upload",
+                data={"directory": "/"},
+                files=[("files", ("a.txt", b"contenido"))],
+            )
+
+        self.assertEqual(response.status_code, 502, response.text)
+        fake_client.upload_file.assert_not_called()
+        actions = self._acciones_auditoria()
+        self.assertEqual(actions["service.file.upload.rejected"]["reason"], "read_error")
+
+    def test_upload_fallo_wings_en_primer_archivo_queda_auditado(self) -> None:
+        service = self._crear_servicio_listo_para_subida()
+        fake_client = Mock()
+        fake_client.upload_file.side_effect = PterodactylError(502, "wings caido")
+
+        with patch("app.main.make_pterodactyl_client_api", return_value=fake_client):
+            response = self.client.post(
+                f"/api/services/{service['id']}/upload",
+                data={"directory": "/"},
+                files=[("files", ("a.txt", b"contenido"))],
+            )
+
+        self.assertEqual(response.status_code, 502, response.text)
+        actions = self._acciones_auditoria()
+        self.assertEqual(actions["service.file.upload.failed"]["error_status"], 502)
+
+    def test_upload_fallo_wings_en_segundo_archivo_audita_parcial(self) -> None:
+        service = self._crear_servicio_listo_para_subida()
+        fake_client = Mock()
+        fake_client.upload_file.side_effect = [None, PterodactylError(503, "wings caido")]
+
+        with patch("app.main.make_pterodactyl_client_api", return_value=fake_client):
+            response = self.client.post(
+                f"/api/services/{service['id']}/upload",
+                data={"directory": "/"},
+                files=[("files", ("a.txt", b"uno")), ("files", ("b.txt", b"dos"))],
+            )
+
+        self.assertEqual(response.status_code, 502, response.text)
+        self.assertEqual(fake_client.upload_file.call_count, 2)
+        actions = self._acciones_auditoria()
+        partial = actions["service.file.upload.partial"]
+        self.assertEqual(len(partial["files"]), 1)
+        self.assertEqual(partial["files"][0]["filename"], "a.txt")
+
+    def test_upload_excepcion_inesperada_audita_parcial_y_propaga(self) -> None:
+        service = self._crear_servicio_listo_para_subida()
+        fake_client = Mock()
+        fake_client.upload_file.side_effect = [None, RuntimeError("boom inesperado")]
+
+        with patch("app.main.make_pterodactyl_client_api", return_value=fake_client):
+            with self.assertRaises(RuntimeError):
+                self.client.post(
+                    f"/api/services/{service['id']}/upload",
+                    data={"directory": "/"},
+                    files=[("files", ("a.txt", b"uno")), ("files", ("b.txt", b"dos"))],
+                )
+
+        actions = self._acciones_auditoria()
+        partial = actions["service.file.upload.partial"]
+        self.assertEqual(partial["error_type"], "RuntimeError")
+        self.assertEqual(len(partial["files"]), 1)
+
+    def test_upload_integridad_contenido_multichunk_y_vacio(self) -> None:
+        service = self._crear_servicio_listo_para_subida()
+        fake = _FakeWingsCaptura()
+        grande = bytes(range(256)) * 40
+
+        with patch("app.main.make_pterodactyl_client_api", return_value=fake):
+            response = self.client.post(
+                f"/api/services/{service['id']}/upload",
+                data={"directory": "/"},
+                files=[("files", ("grande.bin", grande)), ("files", ("vacio.bin", b""))],
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual([r["filename"] for r in fake.recibidos], ["grande.bin", "vacio.bin"])
+        self.assertEqual(fake.recibidos[0]["data"], grande)
+        self.assertEqual(fake.recibidos[1]["data"], b"")
+        sizes = [item["size_bytes"] for item in response.json()["uploaded"]]
+        self.assertEqual(sizes, [len(grande), 0])
+
+        # La subida correcta queda registrada en auditoria.
+        actions = self._acciones_auditoria()
+        self.assertIn("service.file.upload", actions)
+
+    def test_upload_exitoso_con_fallo_de_auditoria_sigue_200(self) -> None:
+        service = self._crear_servicio_listo_para_subida()
+        fake = _FakeWingsCaptura()
+
+        with patch("app.main.make_pterodactyl_client_api", return_value=fake), \
+                patch("app.main.write_audit", side_effect=RuntimeError("audit caida")):
+            response = self.client.post(
+                f"/api/services/{service['id']}/upload",
+                data={"directory": "/"},
+                files=[("files", ("a.txt", b"contenido"))],
+            )
+
+        # El fallo de auditoria no convierte la subida buena en error.
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(len(fake.recibidos), 1)
+        self.assertEqual(fake.recibidos[0]["data"], b"contenido")
+
+    def test_upload_exactamente_en_el_limite_y_uno_mas_rechaza(self) -> None:
+        service = self._crear_servicio_listo_para_subida()
+        env_limits = {
+            "BYTEIN_PORTAL_FILE_UPLOAD_MAX_BYTES": "1024",
+            "BYTEIN_PORTAL_FILE_UPLOAD_TOTAL_MAX_BYTES": "1024",
+        }
+        exacto = bytes(range(256)) * 4
+
+        fake_ok = _FakeWingsCaptura()
+        with patch("app.main.make_pterodactyl_client_api", return_value=fake_ok), \
+                patch.dict(os.environ, env_limits):
+            response = self.client.post(
+                f"/api/services/{service['id']}/upload",
+                data={"directory": "/"},
+                files=[("files", ("exacto.bin", exacto))],
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(fake_ok.recibidos[0]["data"], exacto)
+
+        fake_over = _FakeWingsCaptura()
+        with patch("app.main.make_pterodactyl_client_api", return_value=fake_over), \
+                patch.dict(os.environ, env_limits):
+            response = self.client.post(
+                f"/api/services/{service['id']}/upload",
+                data={"directory": "/"},
+                files=[("files", ("grande.bin", exacto + b"x"))],
+            )
+        self.assertEqual(response.status_code, 413, response.text)
+        self.assertEqual(fake_over.recibidos, [])
+
+    def test_upload_filename_con_slash_rechazado(self) -> None:
+        service = self._crear_servicio_listo_para_subida()
+        fake = _FakeWingsCaptura()
+
+        with patch("app.main.make_pterodactyl_client_api", return_value=fake):
+            response = self.client.post(
+                f"/api/services/{service['id']}/upload",
+                data={"directory": "/"},
+                files=[("files", ("a/b.txt", b"contenido"))],
+            )
+
+        self.assertEqual(response.status_code, 422, response.text)
+        self.assertEqual(fake.recibidos, [])
+
+    def test_upload_nombres_utf8_y_latin1_preservados(self) -> None:
+        service = self._crear_servicio_listo_para_subida()
+        fake = _FakeWingsCaptura()
+
+        with patch("app.main.make_pterodactyl_client_api", return_value=fake):
+            utf8 = self.client.post(
+                f"/api/services/{service['id']}/upload",
+                data={"directory": "/"},
+                files=[("files", ("niño-€.txt", "hola".encode()))],
+            )
+        self.assertEqual(utf8.status_code, 200, utf8.text)
+        self.assertEqual(fake.recibidos[-1]["filename"], "niño-€.txt")
+        self.assertEqual(fake.recibidos[-1]["data"], b"hola")
+
+        fake2 = _FakeWingsCaptura()
+        raw = (
+            b"--XBYTEIN\r\n"
+            b'Content-Disposition: form-data; name="files"; filename="ni\xf1o.txt"\r\n'
+            b"Content-Type: application/octet-stream\r\n\r\n"
+            b"latin1-content\r\n"
+            b"--XBYTEIN--\r\n"
+        )
+        with patch("app.main.make_pterodactyl_client_api", return_value=fake2):
+            latin1 = self.client.post(
+                f"/api/services/{service['id']}/upload",
+                content=raw,
+                headers={"Content-Type": "multipart/form-data; boundary=XBYTEIN"},
+            )
+        self.assertEqual(latin1.status_code, 200, latin1.text)
+        self.assertEqual(fake2.recibidos[-1]["filename"], "niño.txt")
+        self.assertEqual(fake2.recibidos[-1]["data"], b"latin1-content")
+
+    def test_extract_exitosa_queda_auditada(self) -> None:
+        service = self._crear_servicio_listo_para_subida()
+        fake_client = Mock()
+        fake_client.request.return_value = {}
+
+        with patch("app.main.make_pterodactyl_client_api", return_value=fake_client):
+            response = self.client.post(
+                f"/api/services/{service['id']}/extract",
+                json={"root": "/", "file": "bot.zip"},
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        actions = self._acciones_auditoria()
+        self.assertEqual(actions["service.file.extract"], {"file": "bot.zip", "root": "/"})
+
+    def test_extract_wings_4xx_audita_fallido_y_conserva_respuesta(self) -> None:
+        service = self._crear_servicio_listo_para_subida()
+        fake_client = Mock()
+        fake_client.request.side_effect = PterodactylError(400, "unknown archive", kind="http")
+
+        with patch("app.main.make_pterodactyl_client_api", return_value=fake_client):
+            response = self.client.post(
+                f"/api/services/{service['id']}/extract",
+                json={"root": "/", "file": "bot.zip"},
+            )
+
+        self.assertEqual(response.status_code, 400, response.text)
+        self.assertIn("unknown archive", response.text)
+        actions = self._acciones_auditoria()
+        details = actions["service.file.extract.failed"]
+        self.assertEqual(details["error_status"], 400)
+        self.assertEqual(details["category"], "http")
+        self.assertEqual(details["phase"], "unknown")
+        self.assertEqual(set(details), {"file", "root", "phase", "category", "error_status"})
+        self.assertNotIn("unknown archive", str(details))
+        self.assertNotIn("service.file.extract", actions)
+
+    def test_extract_wings_5xx_mapea_502_y_audita_status_crudo(self) -> None:
+        service = self._crear_servicio_listo_para_subida()
+        fake_client = Mock()
+        fake_client.request.side_effect = PterodactylError(500, "boom wings")
+
+        with patch("app.main.make_pterodactyl_client_api", return_value=fake_client):
+            response = self.client.post(
+                f"/api/services/{service['id']}/extract",
+                json={"root": "/", "file": "bot.zip"},
+            )
+
+        self.assertEqual(response.status_code, 502, response.text)
+        actions = self._acciones_auditoria()
+        details = actions["service.file.extract.failed"]
+        self.assertEqual(details["error_status"], 500)
+        self.assertEqual(details["category"], "http")
+
+    def test_extract_timeout_y_comunicacion_quedan_auditados(self) -> None:
+        service = self._crear_servicio_listo_para_subida()
+
+        fake_timeout = Mock()
+        fake_timeout.request.side_effect = PterodactylError(504, "tardo", kind="timeout")
+        with patch("app.main.make_pterodactyl_client_api", return_value=fake_timeout):
+            response = self.client.post(
+                f"/api/services/{service['id']}/extract",
+                json={"root": "/", "file": "bot.zip"},
+            )
+        self.assertEqual(response.status_code, 504, response.text)
+
+        fake_comm = Mock()
+        fake_comm.request.side_effect = PterodactylError(502, "sin conexion", kind="communication")
+        with patch("app.main.make_pterodactyl_client_api", return_value=fake_comm):
+            response = self.client.post(
+                f"/api/services/{service['id']}/extract",
+                json={"root": "/", "file": "bot.zip"},
+            )
+        self.assertEqual(response.status_code, 502, response.text)
+
+        self.client.post("/api/auth/logout")
+        self.login_admin()
+        events = self.client.get("/api/admin/audit").json()
+        categories = {
+            event["details"].get("category")
+            for event in events
+            if event["action"] == "service.file.extract.failed"
+        }
+        self.assertEqual(categories, {"timeout", "communication"})
+
+    def test_extract_excepcion_inesperada_audita_y_propaga(self) -> None:
+        service = self._crear_servicio_listo_para_subida()
+        fake_client = Mock()
+        fake_client.request.side_effect = RuntimeError("boom inesperado")
+
+        with patch("app.main.make_pterodactyl_client_api", return_value=fake_client):
+            with self.assertRaises(RuntimeError):
+                self.client.post(
+                    f"/api/services/{service['id']}/extract",
+                    json={"root": "/", "file": "bot.zip"},
+                )
+
+        actions = self._acciones_auditoria()
+        self.assertEqual(actions["service.file.extract.failed"]["error_type"], "RuntimeError")
+        self.assertEqual(actions["service.file.extract.failed"]["phase"], "unknown")
+
+    def test_extract_fallo_de_auditoria_no_cambia_el_resultado(self) -> None:
+        service = self._crear_servicio_listo_para_subida()
+        fake_client = Mock()
+        fake_client.request.return_value = {}
+
+        with patch("app.main.make_pterodactyl_client_api", return_value=fake_client), \
+                patch("app.main.write_audit", side_effect=RuntimeError("audit caida")):
+            response = self.client.post(
+                f"/api/services/{service['id']}/extract",
+                json={"root": "/", "file": "bot.zip"},
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+
+    def test_extract_fallo_al_cerrar_no_enmascara_resultados(self) -> None:
+        service = self._crear_servicio_listo_para_subida()
+
+        fake_ok = Mock()
+        fake_ok.request.return_value = {}
+        fake_ok.close.side_effect = RuntimeError("close caido")
+        with patch("app.main.make_pterodactyl_client_api", return_value=fake_ok):
+            response = self.client.post(
+                f"/api/services/{service['id']}/extract",
+                json={"root": "/", "file": "bot.zip"},
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+
+        fake_bad = Mock()
+        fake_bad.request.side_effect = PterodactylError(400, "unknown archive", kind="http")
+        fake_bad.close.side_effect = RuntimeError("close caido")
+        with patch("app.main.make_pterodactyl_client_api", return_value=fake_bad):
+            response = self.client.post(
+                f"/api/services/{service['id']}/extract",
+                json={"root": "/", "file": "bot.zip"},
+            )
+        self.assertEqual(response.status_code, 400, response.text)
 
 
 if __name__ == "__main__":

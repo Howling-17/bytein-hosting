@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import secrets
+import tempfile
 import uuid
 from urllib.parse import urlsplit
 from contextlib import asynccontextmanager
@@ -25,6 +26,13 @@ from pydantic import BaseModel, EmailStr, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from starlette.requests import ClientDisconnect
+
+try:
+    # python-multipart fijado expone el paquete como python_multipart.
+    from python_multipart.multipart import MultipartParseError, MultipartParser, parse_options_header
+except ImportError:  # Nombre antiguo del paquete.
+    from multipart.multipart import MultipartParseError, MultipartParser, parse_options_header
 
 from app.database import SessionLocal
 from app.migrations import upgrade_schema
@@ -307,6 +315,76 @@ def write_audit(db: Session, actor_id: str | None, action: str, target_id: str, 
     db.add(AuditEvent(actor_id=actor_id, action=action, target_id=target_id, details=json.dumps(details, sort_keys=True)))
 
 
+# Valores por defecto que estuvieron publicados en .env.example/docker-compose.
+# Nunca deben usarse en produccion: son conocidos por cualquiera que lea el repo.
+KNOWN_DEFAULT_PASSWORDS = frozenset({
+    "local-only-change-this-db-password",
+    "local-only-change-this-root-password",
+    "local-only-change-this-portal-db-password",
+    "local-only-change-this-admin-password",
+})
+
+
+def _runtime_env() -> str:
+    """Entorno de ejecucion: production por defecto (fail-closed)."""
+    mode = os.getenv("BYTEIN_RUNTIME_ENV", "production").strip().lower()
+    return mode if mode in {"production", "development"} else "production"
+
+
+def validate_startup_config() -> list[str]:
+    """Valida la configuracion de arranque segun el entorno.
+
+    production (por defecto, tambien ante valores invalidos): bloquea el
+    arranque con RuntimeError si hay credenciales por defecto conocidas o
+    HTTPS sin cookie Secure. development (explicito, solo local): solo
+    registra avisos, para no romper el desarrollo con Mailpit/HTTP.
+    Devuelve los nombres de las variables con problema (nunca sus valores).
+    """
+    strict = _runtime_env() == "production"
+    warnings: list[str] = []
+
+    raw_mode = os.getenv("BYTEIN_RUNTIME_ENV", "").strip().lower()
+    if raw_mode and raw_mode not in {"production", "development"}:
+        warnings.append("BYTEIN_RUNTIME_ENV")
+        logger.error("BYTEIN_RUNTIME_ENV no es valido; se aplica el modo production (fail-closed).")
+
+    for name in ("BYTEIN_PORTAL_DB_PASSWORD", "BYTEIN_BOOTSTRAP_ADMIN_PASSWORD"):
+        value = os.getenv(name, "")
+        if value in KNOWN_DEFAULT_PASSWORDS:
+            warnings.append(name)
+            logger.error(
+                "Configuracion insegura: %s usa un valor por defecto conocido del repo. "
+                "Rotalo por una clave segura antes de desplegar en produccion.",
+                name,
+            )
+        elif value and len(value) < 16:
+            # Longitud minima en produccion (16). Sin valor se omite: el
+            # arranque ya falla por conexion/ausencia donde corresponda.
+            warnings.append(name)
+            logger.error(
+                "Configuracion insegura: %s es demasiado corta (minimo 16 caracteres en produccion).",
+                name,
+            )
+
+    base_url = os.getenv("BYTEIN_PORTAL_BASE_URL", "").strip().lower()
+    cookie_secure = os.getenv("BYTEIN_COOKIE_SECURE", "true").strip().lower() == "true"
+    if base_url.startswith("https://") and not cookie_secure:
+        warnings.append("BYTEIN_COOKIE_SECURE")
+        logger.error(
+            "Configuracion insegura: BYTEIN_PORTAL_BASE_URL es HTTPS pero "
+            "BYTEIN_COOKIE_SECURE no es true. Las cookies de sesion viajarian sin Secure."
+        )
+
+    if strict and warnings:
+        raise RuntimeError(
+            "Configuracion insegura en produccion: "
+            + ", ".join(sorted(set(warnings)))
+            + ". Corrige el entorno (o usa BYTEIN_RUNTIME_ENV=development solo en local) antes de arrancar."
+        )
+
+    return warnings
+
+
 def bootstrap_admin(db: Session) -> None:
     email = os.getenv("BYTEIN_BOOTSTRAP_ADMIN_EMAIL", "").strip().lower()
     password = os.getenv("BYTEIN_BOOTSTRAP_ADMIN_PASSWORD", "")
@@ -320,6 +398,11 @@ def bootstrap_admin(db: Session) -> None:
             db.add(VerifiedEmail(user_id=existing.id))
             db.commit()
         return
+    if password in KNOWN_DEFAULT_PASSWORDS:
+        raise RuntimeError(
+            "La contrasena inicial del administrador usa un valor por defecto conocido del repo. "
+            "Define una clave segura en BYTEIN_BOOTSTRAP_ADMIN_PASSWORD."
+        )
     user = User(email=email, display_name="Administración ByteIN", password_hash=password_hasher.hash(password), role="admin")
     db.add(user)
     db.flush()
@@ -329,6 +412,9 @@ def bootstrap_admin(db: Session) -> None:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    # Validar ANTES de cualquier efecto secundario (migraciones/bootstrap):
+    # en produccion, una configuracion insegura debe abortar sin tocar la BD.
+    validate_startup_config()
     upgrade_schema()
     with SessionLocal() as db:
         bootstrap_admin(db)
@@ -368,6 +454,124 @@ async def protect_mutating_requests_origin(request: Request, call_next):
         ):
             return Response("Solicitud rechazada: origen no válido.", status_code=403)
     return await call_next(request)
+
+
+class _UploadBodyTooLarge(Exception):
+    """El cuerpo streaming supero el limite antes de llegar al handler."""
+
+
+def _parse_env_int(name: str, default: int | None) -> int | None:
+    """Entero desde env: default si falta/vacio, None si es invalido."""
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+_UPLOAD_BODY_OVERHEAD_BYTES = 16 * 1024 * 1024
+
+
+def _upload_body_cap() -> int:
+    """Tope de cuerpo HTTP para /upload: total configurado + overhead multipart."""
+    total = _parse_env_int("BYTEIN_PORTAL_FILE_UPLOAD_TOTAL_MAX_BYTES", None)
+    if total is None or total < 1:
+        total = 200 * 1024 * 1024
+    return total + _UPLOAD_BODY_OVERHEAD_BYTES
+
+
+class LimitUploadBodyMiddleware:
+    """Limita el cuerpo de las subidas antes del handler, tambien en chunked.
+
+    Cuenta los bytes mientras el cuerpo baja (receive), asi no depende de
+    Content-Length: al superar el tope aborta el parseo y responde 413 sin
+    que el handler llegue a copiar/subir nada a Wings.
+    """
+
+    def __init__(self, app) -> None:
+        self._app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        path = scope.get("path", "")
+        if (
+            scope.get("type") != "http"
+            or scope.get("method") != "POST"
+            or not path.startswith("/api/services/")
+            or not path.endswith("/upload")
+        ):
+            await self._app(scope, receive, send)
+            return
+
+        cap = _upload_body_cap()
+        headers = {key.lower(): value for key, value in scope.get("headers", [])}
+        raw_length = headers.get(b"content-length", b"").decode("latin-1").strip()
+        if raw_length:
+            try:
+                declared = int(raw_length)
+            except ValueError:
+                declared = None
+            if declared is not None and declared > cap:
+                await self._send_413(send)
+                return
+
+        received = 0
+        exceeded = False
+        started = False
+        replaced = False
+
+        async def _send(message) -> None:
+            nonlocal started, replaced
+            if replaced:
+                return
+            if exceeded and message["type"] == "http.response.start":
+                # El parser convirtio el corte en un 400: se reescribe a 413.
+                replaced = True
+                await self._send_413(send)
+                return
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        async def _receive():
+            nonlocal received, exceeded
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > cap:
+                    exceeded = True
+                    raise _UploadBodyTooLarge()
+            return message
+
+        try:
+            await self._app(scope, _receive, _send)
+        except _UploadBodyTooLarge:
+            if not started and not replaced:
+                await self._send_413(send)
+        except BaseExceptionGroup as group:
+            # BaseHTTPMiddleware puede envolver la excepcion en un grupo.
+            if any(isinstance(item, _UploadBodyTooLarge) for item in group.exceptions):
+                if not started and not replaced:
+                    await self._send_413(send)
+            else:
+                raise
+
+    @staticmethod
+    async def _send_413(send) -> None:
+        body = b'{"detail":"El cuerpo de la subida supera el limite permitido."}'
+        await send({
+            "type": "http.response.start",
+            "status": 413,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode()),
+            ],
+        })
+        await send({"type": "http.response.body", "body": body})
+
+
+app.add_middleware(LimitUploadBodyMiddleware)
 
 
 def get_db():
@@ -641,7 +845,7 @@ def pterodactyl_client_or_503() -> PterodactylClient:
 
 
 def pterodactyl_error_status(error: PterodactylError) -> int:
-    return error.status_code if error.status_code in {400, 404, 409, 422, 504} else 502
+    return error.status_code if error.status_code in {400, 404, 409, 413, 422, 504} else 502
 
 
 def sync_contract_servers(db: Session, contract: Contract, *, suspended: bool) -> None:
@@ -894,7 +1098,6 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Datab
         raise HTTPException(status_code=401, detail="Correo o contraseña incorrectos.")
     if user.role == "customer" and db.get(VerifiedEmail, user.id) is None:
         raise HTTPException(status_code=403, detail="Verifica tu correo antes de iniciar sesión. Puedes solicitar reenviar el enlace.")
-    if user.role == "customer" and db.get(VerifiedEmail, user.id) is None:
         raise HTTPException(status_code=403, detail="Verifica tu correo antes de iniciar sesión. Puedes solicitar reenviar el enlace.")
     clear_throttle(db, throttle_key)
     db.execute(UserSession.__table__.delete().where(UserSession.expires_at <= utc_now()))
@@ -977,7 +1180,9 @@ def upload_payment_proof(
     if current_proof:
         raise HTTPException(status_code=409, detail="Ya hay un comprobante pendiente de revisión para este contrato.")
 
-    maximum_size = int(os.getenv("BYTEIN_PAYMENT_PROOF_MAX_BYTES", str(5 * 1024 * 1024)))
+    maximum_size = _parse_env_int("BYTEIN_PAYMENT_PROOF_MAX_BYTES", 5 * 1024 * 1024)
+    if maximum_size is None or maximum_size < 1:
+        raise HTTPException(status_code=503, detail="La configuración de comprobantes no es válida.")
     data = file.file.read(maximum_size + 1)
     if len(data) > maximum_size:
         raise HTTPException(status_code=413, detail="El comprobante supera el límite de 5 MiB.")
@@ -1185,8 +1390,10 @@ def get_operable_service(service_id: str, db: Session, user: User) -> HostedServ
     service = db.get(HostedService, service_id)
     if service is None or (user.role == "customer" and service.user_id != user.id):
         raise HTTPException(status_code=404, detail="No se encontró el servicio.")
-    if user.role not in {"customer", "admin", "support"}:
-        raise HTTPException(status_code=403, detail="No tienes permiso para administrar este servicio.")
+    # Matriz de permisos (Etapa A): Support atiende tickets, pero no opera
+    # servidores de clientes (power, archivos, consola, backups, variables).
+    if user.role not in {"customer", "admin"}:
+        raise HTTPException(status_code=403, detail="El rol de soporte no puede operar servidores de clientes.")
     if service.status != "ready" or not service.pterodactyl_identifier:
         raise HTTPException(status_code=409, detail="El servicio todavía no está disponible.")
     return service
@@ -1226,72 +1433,379 @@ def service_power(service_id: str, payload: ServicePowerRequest, db: Database, u
     return result
 
 
+def _upload_limits() -> tuple[int, int]:
+    """Limites (por archivo, total por peticion) desde env, con error controlado.
+
+    Valores malformados o incoherentes (total < por archivo) devuelven 503
+    de configuracion, nunca un 500 por ValueError.
+    """
+    per_file = _parse_env_int("BYTEIN_PORTAL_FILE_UPLOAD_MAX_BYTES", 100 * 1024 * 1024)
+    total = _parse_env_int(
+        "BYTEIN_PORTAL_FILE_UPLOAD_TOTAL_MAX_BYTES",
+        per_file * 2 if per_file is not None else None,
+    )
+    if per_file is None or total is None or per_file < 1 or total < per_file:
+        raise HTTPException(
+            status_code=503,
+            detail="La configuración de límites de subida no es válida.",
+        )
+    return per_file, total
+
+
+def validar_ruta_archivo(valor: str, campo: str) -> str:
+    """Valida una ruta dentro del servidor del cliente (separador '/')."""
+    if not isinstance(valor, str):
+        raise HTTPException(status_code=422, detail=f"La ruta de {campo} no es válida.")
+    ruta = valor.strip()
+    if not ruta or len(ruta) > 1024 or "\x00" in ruta or "\\" in ruta:
+        raise HTTPException(status_code=422, detail=f"La ruta de {campo} no es válida.")
+    if ".." in ruta.split("/"):
+        raise HTTPException(status_code=422, detail=f"La ruta de {campo} no es válida.")
+    return ruta
+
+
+def validar_nombre_segmento(valor: str, campo: str) -> str:
+    """Valida un unico segmento de nombre (sin separadores ni traversal)."""
+    nombre = valor.strip() if isinstance(valor, str) else ""
+    if (
+        not nombre
+        or nombre in {".", ".."}
+        or len(nombre) > 255
+        or "/" in nombre
+        or "\\" in nombre
+        or "\x00" in nombre
+    ):
+        raise HTTPException(status_code=422, detail=f"El {campo} no es válido.")
+    return nombre
+
+
+class _RechazoSubida(Exception):
+    """Rechazo detectado durante el parseo multipart (limites o lectura)."""
+
+    def __init__(
+        self,
+        reason: str,
+        filename: str | None = None,
+        attempted_total: int | None = None,
+        error_type: str | None = None,
+    ) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.filename = filename
+        self.attempted_total = attempted_total
+        self.error_type = error_type
+
+
+# python-multipart 0.0.20 (fijada) no expone limites de cabecera en su
+# constructor (max_header_* llegaron en versiones posteriores): el tope
+# vive en nuestros callbacks y corta antes de acumular sin control.
+_MAX_BYTES_CABECERA = 8192
+_MAX_CABECERAS_POR_PARTE = 32
+
+
+def _decodificar_campo(raw: bytes) -> str:
+    """Decodifica un campo/nombre: UTF-8 estricto, Latin-1 como respaldo."""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("latin-1")
+
+
+class _ParserSubida:
+    """Callbacks del parser multipart: duenio unico de los spools temporales.
+
+    Cada spool se cierra explicitamente: al terminar una parte pasa a
+    `archivos` (propiedad del handler, que lo cierra tras subir) y, si el
+    parseo aborta, `cerrar_todo()` cierra el actual y los ya registrados.
+    Asi el cierre no depende del GC ni de la limpieza del parser de
+    Starlette (que en la version fijada solo cierra ante MultiPartException).
+    """
+
+    def __init__(self, per_file_max: int, total_max: int) -> None:
+        self._per_file_max = per_file_max
+        self._total_max = total_max
+        self._total = 0
+        self._conteo = 0
+        self.directory_value = "/"
+        self.archivos: list[tuple[str, tempfile.SpooledTemporaryFile, int, str | None]] = []
+        self.finalizado = False
+        self._reiniciar_parte()
+
+    def _reiniciar_parte(self) -> None:
+        self._headers: dict[bytes, bytes] = {}
+        self._header_field = b""
+        self._header_value = b""
+        self._campo = ""
+        self._es_archivo = False
+        self._nombre: str | None = None
+        self._content_type: str | None = None
+        self._spool: tempfile.SpooledTemporaryFile | None = None
+        self._size = 0
+        self._buffer_dir = bytearray()
+        self._conteo_cabeceras = 0
+
+    def cerrar_todo(self) -> None:
+        if self._spool is not None:
+            self._spool.close()
+            self._spool = None
+        for _, spool, _, _ in self.archivos:
+            spool.close()
+        self.archivos.clear()
+
+    def on_part_begin(self) -> None:
+        self._reiniciar_parte()
+
+    def on_header_field(self, data: bytes, start: int, end: int) -> None:
+        fragmento = data[start:end]
+        self._comprobar_tamano_cabecera(extra_campo=len(fragmento))
+        self._header_field += fragmento
+
+    def on_header_value(self, data: bytes, start: int, end: int) -> None:
+        fragmento = data[start:end]
+        self._comprobar_tamano_cabecera(extra_valor=len(fragmento))
+        self._header_value += fragmento
+
+    def _comprobar_tamano_cabecera(self, extra_campo: int = 0, extra_valor: int = 0) -> None:
+        # Chequeo prospectivo: se rechaza ANTES de concatenar el fragmento,
+        # asi los buffers nunca superan _MAX_BYTES_CABECERA ni por un slice.
+        if len(self._header_field) + extra_campo + len(self._header_value) + extra_valor > _MAX_BYTES_CABECERA:
+            raise HTTPException(status_code=400, detail="There was an error parsing the body")
+
+    def on_header_end(self) -> None:
+        self._conteo_cabeceras += 1
+        if self._conteo_cabeceras > _MAX_CABECERAS_POR_PARTE:
+            raise HTTPException(status_code=400, detail="There was an error parsing the body")
+        self._headers[self._header_field.lower()] = self._header_value
+        self._header_field = b""
+        self._header_value = b""
+
+    def on_headers_finished(self) -> None:
+        disposition = self._headers.get(b"content-disposition", b"")
+        _, params = parse_options_header(disposition)
+        self._campo = _decodificar_campo(params.get(b"name", b""))
+
+        if b"filename" in params and self._campo == "files":
+            self._conteo += 1
+            if self._conteo > 20:
+                raise HTTPException(status_code=422, detail="Selecciona entre 1 y 20 archivos por carga.")
+            filename = validar_nombre_segmento(
+                _decodificar_campo(params[b"filename"]),
+                "nombre de archivo",
+            )
+            self._nombre = filename
+            self._es_archivo = True
+            content_type = self._headers.get(b"content-type", b"").decode("latin-1").strip()
+            self._content_type = content_type or None
+            self._spool = tempfile.SpooledTemporaryFile(max_size=1024 * 1024)
+            self._size = 0
+
+    def on_part_data(self, data: bytes, start: int, end: int) -> None:
+        chunk = data[start:end]
+        if self._es_archivo:
+            self._size += len(chunk)
+            self._total += len(chunk)
+            if self._size > self._per_file_max:
+                raise _RechazoSubida("per_file_limit", filename=self._nombre)
+            if self._total > self._total_max:
+                raise _RechazoSubida("total_limit", attempted_total=self._total)
+            try:
+                self._spool.write(chunk)
+            except OSError as error:
+                raise _RechazoSubida(
+                    "read_error",
+                    filename=self._nombre,
+                    error_type=type(error).__name__,
+                ) from error
+        elif self._campo == "directory":
+            self._buffer_dir += chunk
+            if len(self._buffer_dir) > 8192:
+                raise _RechazoSubida("invalid_directory")
+        # Otros campos se descartan sin acumular.
+
+    def on_part_end(self) -> None:
+        if self._es_archivo:
+            self._spool.seek(0)
+            self.archivos.append((self._nombre, self._spool, self._size, self._content_type))
+            self._spool = None
+        elif self._campo == "directory":
+            self.directory_value = _decodificar_campo(bytes(self._buffer_dir)) or "/"
+
+    def on_end(self) -> None:
+        self.finalizado = True
+
+
+async def _parsear_subida(
+    request: Request,
+    per_file_max: int,
+    total_max: int,
+) -> tuple[str, list[tuple[str, tempfile.SpooledTemporaryFile, int, str | None]]]:
+    """Parsea el multipart contando bytes reales y cerrando todo al fallar.
+
+    Devuelve (directorio validado, archivos) solo si el cuerpo completo y
+    bien formado llego; ante cualquier error cierra explicitamente todos
+    los spools creados (actual y ya registrados) antes de propagar.
+    """
+    try:
+        _, params = parse_options_header(request.headers.get("content-type", ""))
+        boundary = params[b"boundary"]
+    except (KeyError, ValueError, TypeError):
+        raise HTTPException(status_code=400, detail="There was an error parsing the body")
+
+    handler = _ParserSubida(per_file_max, total_max)
+    callbacks = {
+        "on_part_begin": handler.on_part_begin,
+        "on_part_data": handler.on_part_data,
+        "on_part_end": handler.on_part_end,
+        "on_header_field": handler.on_header_field,
+        "on_header_value": handler.on_header_value,
+        "on_header_end": handler.on_header_end,
+        "on_headers_finished": handler.on_headers_finished,
+        "on_end": handler.on_end,
+    }
+    parser = MultipartParser(boundary, callbacks)
+
+    completed = False
+    try:
+        async for chunk in request.stream():
+            parser.write(chunk)
+        parser.finalize()
+        if not handler.finalizado:
+            raise HTTPException(status_code=400, detail="There was an error parsing the body")
+        if not handler.archivos:
+            raise HTTPException(status_code=422, detail="Selecciona entre 1 y 20 archivos por carga.")
+        directory = validar_ruta_archivo(handler.directory_value or "/", "directorio")
+        completed = True
+        return directory, handler.archivos
+    except (MultipartParseError, ValueError) as error:
+        raise HTTPException(status_code=400, detail="There was an error parsing the body") from error
+    finally:
+        if not completed:
+            handler.cerrar_todo()
+
+
 @app.get("/api/services/{service_id}/files")
 def service_files(service_id: str, db: Database, user: CurrentUser, directory: str = "/") -> dict:
     service = get_operable_service(service_id, db, user)
+    directory = validar_ruta_archivo(directory, "directorio")
     return run_service_client_request(service, "GET", "files", params={"directory": directory})
 
 
 @app.get("/api/services/{service_id}/file")
 def service_file_contents(service_id: str, file: str, db: Database, user: CurrentUser):
     service = get_operable_service(service_id, db, user)
-    return {"content": run_service_client_request(service, "GET", "files/contents", params={"file": file})}
+    ruta = validar_ruta_archivo(file, "archivo")
+    return {"content": run_service_client_request(service, "GET", "files/contents", params={"file": ruta})}
 
 
 @app.put("/api/services/{service_id}/file")
 def service_file_write(service_id: str, payload: ServiceFileWriteRequest, db: Database, user: CurrentUser) -> dict:
     service = get_operable_service(service_id, db, user)
-    result = run_service_client_request(service, "POST", "files/write", params={"file": payload.file}, content=payload.content)
-    write_audit(db, user.id, "service.file.write", service.id, {"file": payload.file})
+    ruta = validar_ruta_archivo(payload.file, "archivo")
+    result = run_service_client_request(service, "POST", "files/write", params={"file": ruta}, content=payload.content)
+    write_audit(db, user.id, "service.file.write", service.id, {"file": ruta})
     db.commit()
     return result
 
 
+def _auditar_subida(db: Session, user_id: str, action: str, service_id: str, details: dict) -> None:
+    """Audita una subida sin enmascarar nunca el error original.
+
+    Si la escritura de auditoria falla, se revierte la sesion y se registra
+    el fallo de auditoria; el error que motivo el evento se propaga intacto.
+    """
+    try:
+        write_audit(db, user_id, action, service_id, details)
+        db.commit()
+    except Exception:
+        # Se registra primero el error original con su traceback. Si el
+        # rollback tambien falla, ese segundo error se registra aparte y
+        # nunca sustituye al primero ni se propaga al llamador.
+        logger.exception("No se pudo registrar la auditoria de subida (%s)", action)
+        try:
+            db.rollback()
+        except Exception:
+            logger.exception("Tampoco se pudo revertir la sesion al auditar la subida (%s)", action)
+
+
 @app.post("/api/services/{service_id}/upload")
-def service_file_upload(
+async def service_file_upload(
+    request: Request,
     service_id: str,
     db: Database,
     user: CurrentUser,
-    files: list[UploadFile] = File(...),
-    directory: str = Form("/"),
 ) -> dict[str, object]:
     service = get_operable_service(service_id, db, user)
-    directory = directory.strip() or "/"
-    if "\x00" in directory or ".." in directory.replace("\\", "/").split("/"):
-        raise HTTPException(status_code=422, detail="La ruta de destino no es válida.")
-    if not files or len(files) > 20:
-        raise HTTPException(status_code=422, detail="Selecciona entre 1 y 20 archivos por carga.")
-    maximum_size = int(os.getenv("BYTEIN_PORTAL_FILE_UPLOAD_MAX_BYTES", str(100 * 1024 * 1024)))
-    if maximum_size < 1:
-        raise HTTPException(status_code=503, detail="La carga de archivos no está configurada.")
-    for file in files:
-        if file.size is not None and file.size > maximum_size:
-            raise HTTPException(status_code=413, detail=f"{file.filename or 'El archivo'} supera el límite de {maximum_size // (1024 * 1024)} MiB.")
+    per_file_max, total_max = _upload_limits()
     client = service_client_or_503()
     uploaded: list[dict[str, str | int]] = []
+    preparados: list[tuple[str, tempfile.SpooledTemporaryFile, int, str | None]] = []
+    directory = "/"
     try:
-        for file in files:
-            filename = (file.filename or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
-            if not filename or filename in {".", ".."} or "\x00" in filename:
-                raise HTTPException(status_code=422, detail="El nombre de uno de los archivos no es válido.")
-            client.upload_file(service.pterodactyl_identifier, filename, file.file, directory, file.content_type)
-            uploaded.append({"filename": filename, "size_bytes": int(file.size or 0)})
+        # Fase 1: parsear y contar TODO el cuerpo (por archivo y acumulado)
+        # con spools propios antes de subir el primero a Wings. Si el parseo
+        # aborta (limite, truncado, desconexion), _parsear_subida ya cerro
+        # explicitamente todos sus temporales.
+        directory, preparados = await _parsear_subida(request, per_file_max, total_max)
+
+        # Fase 2: subir solo cuando todo el lote cabe en los limites.
+        for filename, limitado, size_bytes, content_type in preparados:
+            client.upload_file(service.pterodactyl_identifier, filename, limitado, directory, content_type)
+            uploaded.append({"filename": filename, "size_bytes": size_bytes})
+    except _RechazoSubida as rechazo:
+        if rechazo.reason == "invalid_directory":
+            raise HTTPException(status_code=422, detail="La ruta de directorio no es válida.")
+        details: dict = {"reason": rechazo.reason}
+        if rechazo.filename:
+            details["filename"] = rechazo.filename
+        if rechazo.reason == "per_file_limit":
+            details["limit_bytes"] = per_file_max
+            _auditar_subida(db, user.id, "service.file.upload.rejected", service.id, details)
+            raise HTTPException(
+                status_code=413,
+                detail=f"{rechazo.filename} supera el límite de {per_file_max // (1024 * 1024)} MiB.",
+            )
+        if rechazo.reason == "total_limit":
+            details["attempted_total_bytes"] = rechazo.attempted_total
+            details["limit_bytes"] = total_max
+            _auditar_subida(db, user.id, "service.file.upload.rejected", service.id, details)
+            raise HTTPException(
+                status_code=413,
+                detail=f"La carga supera el límite total de {total_max // (1024 * 1024)} MiB.",
+            )
+        details["error_type"] = rechazo.error_type or "OSError"
+        _auditar_subida(db, user.id, "service.file.upload.rejected", service.id, details)
+        raise HTTPException(status_code=502, detail="No se pudo leer el archivo subido.")
+    except (HTTPException, ClientDisconnect):
+        raise
     except PterodactylError as error:
+        if uploaded:
+            # Subida parcial: queda auditada antes de propagar el error.
+            _auditar_subida(db, user.id, "service.file.upload.partial", service.id, {"files": uploaded, "error_status": error.status_code})
+        else:
+            _auditar_subida(db, user.id, "service.file.upload.failed", service.id, {"error_status": error.status_code})
         raise HTTPException(status_code=pterodactyl_error_status(error), detail=str(error)) from error
+    except Exception as error:
+        if uploaded:
+            _auditar_subida(db, user.id, "service.file.upload.partial", service.id, {"files": uploaded, "error_type": type(error).__name__})
+        else:
+            _auditar_subida(db, user.id, "service.file.upload.failed", service.id, {"error_type": type(error).__name__})
+        raise
     finally:
+        for _, limitado, _, _ in preparados:
+            limitado.close()
         client.close()
-        for file in files:
-            file.file.close()
-    write_audit(db, user.id, "service.file.upload", service.id, {"directory": directory, "files": uploaded})
-    db.commit()
+    _auditar_subida(db, user.id, "service.file.upload", service.id, {"directory": directory, "files": uploaded})
     return {"uploaded": uploaded, "directory": directory}
 
 
 @app.post("/api/services/{service_id}/folders")
 def service_folder_create(service_id: str, payload: ServiceFolderRequest, db: Database, user: CurrentUser) -> dict:
     service = get_operable_service(service_id, db, user)
-    result = run_service_client_request(service, "POST", "files/create-folder", payload=payload.model_dump())
-    write_audit(db, user.id, "service.file.mkdir", service.id, {"root": payload.root, "name": payload.name})
+    data = payload.model_dump()
+    data["root"] = validar_ruta_archivo(payload.root, "raíz")
+    data["name"] = validar_nombre_segmento(payload.name, "nombre")
+    result = run_service_client_request(service, "POST", "files/create-folder", payload=data)
+    write_audit(db, user.id, "service.file.mkdir", service.id, {"root": data["root"], "name": data["name"]})
     db.commit()
     return result
 
@@ -1299,8 +1813,11 @@ def service_folder_create(service_id: str, payload: ServiceFolderRequest, db: Da
 @app.post("/api/services/{service_id}/files/delete")
 def service_files_delete(service_id: str, payload: ServiceFileDeleteRequest, db: Database, user: CurrentUser) -> dict:
     service = get_operable_service(service_id, db, user)
-    result = run_service_client_request(service, "POST", "files/delete", payload=payload.model_dump())
-    write_audit(db, user.id, "service.file.delete", service.id, {"root": payload.root, "files": payload.files})
+    data = payload.model_dump()
+    data["root"] = validar_ruta_archivo(payload.root, "raíz")
+    data["files"] = [validar_ruta_archivo(item, "archivo") for item in payload.files]
+    result = run_service_client_request(service, "POST", "files/delete", payload=data)
+    write_audit(db, user.id, "service.file.delete", service.id, {"root": data["root"], "files": data["files"]})
     db.commit()
     return result
 
@@ -1308,11 +1825,44 @@ def service_files_delete(service_id: str, payload: ServiceFileDeleteRequest, db:
 @app.post("/api/services/{service_id}/extract")
 def service_archive_extract(service_id: str, payload: ServiceExtractArchiveRequest, db: Database, user: CurrentUser) -> dict:
     service = get_operable_service(service_id, db, user)
-    if ".." in payload.file.replace("\\", "/").split("/") or "\x00" in payload.file:
-        raise HTTPException(status_code=422, detail="La ruta del archivo no es válida.")
-    result = run_service_client_request(service, "POST", "files/decompress", payload=payload.model_dump())
-    write_audit(db, user.id, "service.file.extract", service.id, {"file": payload.file, "root": payload.root})
-    db.commit()
+    data = payload.model_dump()
+    data["file"] = validar_ruta_archivo(payload.file, "archivo")
+    data["root"] = validar_ruta_archivo(payload.root, "raíz")
+    client = service_client_or_503()
+    try:
+        result = client.request(
+            "POST",
+            service.pterodactyl_identifier,
+            "files/decompress",
+            params=None,
+            payload=data,
+            content=None,
+        )
+    except PterodactylError as error:
+        # phase "unknown": el portal no puede saber si Wings ya escribio
+        # archivos parciales antes de responder con error.
+        _auditar_subida(db, user.id, "service.file.extract.failed", service.id, {
+            "file": data["file"],
+            "root": data["root"],
+            "phase": "unknown",
+            "category": error.kind,
+            "error_status": error.status_code,
+        })
+        raise HTTPException(status_code=pterodactyl_error_status(error), detail=str(error)) from error
+    except Exception as error:
+        _auditar_subida(db, user.id, "service.file.extract.failed", service.id, {
+            "file": data["file"],
+            "root": data["root"],
+            "phase": "unknown",
+            "error_type": type(error).__name__,
+        })
+        raise
+    finally:
+        try:
+            client.close()
+        except Exception:
+            logger.exception("No se pudo cerrar el cliente de Pterodactyl tras la extraccion")
+    _auditar_subida(db, user.id, "service.file.extract", service.id, {"file": data["file"], "root": data["root"]})
     return result
 
 

@@ -128,6 +128,12 @@ func (re *RequestError) asFilesystemError() (int, string) {
 	if filesystem.IsErrorCode(err, filesystem.ErrCodeIsDirectory) || strings.Contains(err.Error(), "filesystem: is a directory") {
 		return http.StatusBadRequest, "Cannot perform that action: file is a directory."
 	}
+	if filesystem.IsErrorCode(err, filesystem.ErrCodeTooManyEntries) || strings.Contains(err.Error(), "too many entries") {
+		return http.StatusRequestEntityTooLarge, "The archive contains too many entries to be extracted."
+	}
+	if filesystem.IsErrorCode(err, filesystem.ErrCodeTooLarge) || strings.Contains(err.Error(), "exceeds the maximum extracted size") {
+		return http.StatusRequestEntityTooLarge, "The archive exceeds the maximum allowed extracted size."
+	}
 	if filesystem.IsErrorCode(err, filesystem.ErrCodeDiskSpace) || strings.Contains(err.Error(), "filesystem: not enough disk space") {
 		return http.StatusBadRequest, "There is not enough disk space available to perform that action."
 	}

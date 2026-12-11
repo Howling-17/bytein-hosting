@@ -4,6 +4,7 @@ import os
 import re
 import secrets
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass
 from urllib.parse import quote, urlparse
 
@@ -11,9 +12,45 @@ import httpx
 
 
 class PterodactylError(RuntimeError):
-    def __init__(self, status_code: int, message: str):
+    def __init__(self, status_code: int, message: str, kind: str = "http"):
         super().__init__(message)
         self.status_code = status_code
+        # Origen del fallo para auditoria: http (respuesta de Wings),
+        # timeout o communication. No altera los codigos HTTP existentes.
+        self.kind = kind
+
+
+def _normalizar_host_confiable(entry: str) -> str:
+    """Normaliza una entrada de host confiable a 'host' o 'host:puerto'.
+
+    Acepta hosts desnudos, 'host:puerto', URLs completas y la forma IPv6 con
+    corchetes ('[::1]:8080' -> '::1:8080', igual que urlparse.hostname).
+    Quita un punto final del hostname. Devuelve '' si no hay host usable.
+    """
+    texto = entry.strip().lower()
+    if not texto:
+        return ""
+
+    if "://" in texto:
+        parsed_entry = urlparse(texto)
+        host = (parsed_entry.hostname or "").lower()
+        if host.endswith("."):
+            host = host[:-1]
+        return f"{host}:{parsed_entry.port}" if parsed_entry.port else host
+
+    if texto.startswith("["):
+        cierre = texto.find("]")
+        if cierre != -1:
+            host = texto[1:cierre]
+            if host.endswith("."):
+                host = host[:-1]
+            return f"{host}{texto[cierre + 1:]}"
+
+    if ".:" in texto:
+        return texto.replace(".:", ":", 1)
+    if texto.endswith("."):
+        return texto[:-1]
+    return texto
 
 
 @dataclass(frozen=True)
@@ -221,10 +258,37 @@ class PterodactylClient:
         }
 
 
+# Operaciones exactas (metodo, endpoint) que el portal puede delegar en la
+# Client API. Cualquier otra combinacion se rechaza antes de llamar al panel:
+# la clave privilegiada nunca debe poder usarse para endpoints arbitrarios.
+CLIENT_API_ALLOWED_OPERATIONS = frozenset({
+    ("GET", "resources"),
+    ("GET", "startup"),
+    ("GET", "websocket"),
+    ("POST", "power"),
+    ("GET", "files"),
+    ("GET", "files/contents"),
+    ("GET", "files/upload"),
+    ("POST", "files/write"),
+    ("POST", "files/create-folder"),
+    ("POST", "files/delete"),
+    ("POST", "files/decompress"),
+    ("GET", "backups"),
+    ("POST", "backups"),
+    ("PUT", "startup/variable"),
+})
+
+
 class PterodactylClientApi:
     """Server-side proxy for customer server operations; its privileged key never leaves this process."""
 
-    def __init__(self, internal_url: str, api_key: str, transport: httpx.BaseTransport | None = None):
+    def __init__(
+        self,
+        internal_url: str,
+        api_key: str,
+        transport: httpx.BaseTransport | None = None,
+        trusted_upload_hosts: Iterable[str] | None = None,
+    ):
         self.client = httpx.Client(
             base_url=f"{internal_url.rstrip('/')}/api/client",
             headers={"Authorization": f"Bearer {api_key}", "Accept": "application/vnd.pterodactyl.v1+json"},
@@ -236,6 +300,19 @@ class PterodactylClientApi:
             follow_redirects=False,
             transport=transport,
         )
+        # Destinos confiables para las URLs firmadas de subida (SSRF): el host
+        # del propio panel mas los Wings declarados explicitamente.
+        self._trusted_upload_hosts: set[str] = set()
+        candidates: list[str] = [urlparse(internal_url).hostname or ""]
+        candidates.extend(trusted_upload_hosts or [])
+        candidates.extend(os.getenv("BYTEIN_TRUSTED_UPLOAD_HOSTS", "").split(","))
+        for candidate in candidates:
+            try:
+                entry = _normalizar_host_confiable(candidate)
+            except ValueError:
+                continue  # Entrada invalida en la allowlist: se ignora (fail-closed).
+            if entry:
+                self._trusted_upload_hosts.add(entry)
 
     @classmethod
     def from_env(cls) -> PterodactylClientApi | None:
@@ -249,12 +326,16 @@ class PterodactylClientApi:
         self.upload_client.close()
 
     def request(self, method: str, identifier: str, endpoint: str, *, params: dict | None = None, payload: dict | None = None, content: str | None = None):
+        normalized_method = method.upper()
+        normalized_endpoint = endpoint.strip().lstrip("/")
+        if (normalized_method, normalized_endpoint) not in CLIENT_API_ALLOWED_OPERATIONS:
+            raise PterodactylError(403, "Operacion de Pterodactyl no permitida por el portal.")
         try:
-            response = self.client.request(method, f"servers/{quote(identifier, safe='')}/{endpoint.lstrip('/')}", params=params, json=payload, content=content)
+            response = self.client.request(normalized_method, f"servers/{quote(identifier, safe='')}/{normalized_endpoint}", params=params, json=payload, content=content)
         except httpx.TimeoutException as error:
-            raise PterodactylError(504, "Pterodactyl tardó demasiado en responder.") from error
+            raise PterodactylError(504, "Pterodactyl tardó demasiado en responder.", kind="timeout") from error
         except httpx.HTTPError as error:
-            raise PterodactylError(502, "No se pudo conectar con Pterodactyl.") from error
+            raise PterodactylError(502, "No se pudo conectar con Pterodactyl.", kind="communication") from error
         if response.status_code == 204:
             return {}
         if response.is_error:
@@ -271,9 +352,21 @@ class PterodactylClientApi:
         signed = self.request("GET", identifier, "files/upload")
         try:
             upload_url = signed["attributes"]["url"]
-            parsed = urlparse(upload_url)
+            try:
+                parsed = urlparse(upload_url)
+                hostname = (parsed.hostname or "").lower()
+                port = parsed.port
+            except ValueError:
+                raise PterodactylError(502, "Pterodactyl devolvió una dirección de subida inválida.")
             if parsed.scheme not in {"http", "https"} or not parsed.netloc:
                 raise PterodactylError(502, "Pterodactyl devolvió una dirección de subida inválida.")
+            if parsed.username or parsed.password:
+                raise PterodactylError(502, "Pterodactyl devolvió una dirección de subida con credenciales incrustadas.")
+            if hostname.endswith("."):
+                hostname = hostname[:-1]
+            host_with_port = f"{hostname}:{port}" if port else hostname
+            if not hostname or (hostname not in self._trusted_upload_hosts and host_with_port not in self._trusted_upload_hosts):
+                raise PterodactylError(502, "Pterodactyl devolvió una dirección de subida no confiable.")
             # Do not forward the privileged Client API Authorization header to Wings.
             response = self.upload_client.post(
                 upload_url,
@@ -283,15 +376,18 @@ class PterodactylClientApi:
         except KeyError as error:
             raise PterodactylError(502, "Pterodactyl no devolvió la dirección de subida.") from error
         except httpx.TimeoutException as error:
-            raise PterodactylError(504, "La carga de archivos tardó demasiado en responder.") from error
+            raise PterodactylError(504, "La carga de archivos tardó demasiado en responder.", kind="timeout") from error
         except httpx.HTTPError as error:
-            raise PterodactylError(502, "No se pudo conectar con Wings para subir el archivo.") from error
-        if response.is_error:
+            raise PterodactylError(502, "No se pudo conectar con Wings para subir el archivo.", kind="communication") from error
+        if not 200 <= response.status_code < 300:
             try:
                 detail = response.json().get("error")
             except (ValueError, AttributeError):
                 detail = None
-            raise PterodactylError(response.status_code, detail or "Wings rechazó la subida del archivo.")
+            raise PterodactylError(
+                response.status_code if response.status_code >= 400 else 502,
+                detail or "Wings rechazó la subida del archivo.",
+            )
 
 
 def make_pterodactyl_client_api() -> PterodactylClientApi | None:

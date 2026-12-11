@@ -4,7 +4,7 @@ import unittest
 
 import httpx
 
-from app.pterodactyl import PterodactylClient, PterodactylClientApi, PterodactylSettings
+from app.pterodactyl import PterodactylClient, PterodactylClientApi, PterodactylError, PterodactylSettings
 
 
 def settings() -> PterodactylSettings:
@@ -156,10 +156,207 @@ class PterodactylProvisioningTests(unittest.TestCase):
             self.assertIn(b"zip-data", request.content)
             return httpx.Response(204)
 
-        client = PterodactylClientApi("http://pterodactyl.test", "client-api-secret", httpx.MockTransport(handler))
+        client = PterodactylClientApi(
+            "http://pterodactyl.test",
+            "client-api-secret",
+            httpx.MockTransport(handler),
+            trusted_upload_hosts=["wings.test"],
+        )
         client.upload_file("node91", "bot.zip", io.BytesIO(b"zip-data"), "/", "application/zip")
         client.close()
         self.assertEqual(len(calls), 2)
+
+    def test_client_api_rechaza_metodo_no_permitido_sin_llamar_al_panel(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise AssertionError("La allowlist debe cortar antes de llamar al panel")
+
+        client = PterodactylClientApi("http://pterodactyl.test", "client-api-secret", httpx.MockTransport(handler))
+
+        with self.assertRaises(PterodactylError) as ctx:
+            client.request("DELETE", "node91", "power")
+
+        client.close()
+        self.assertEqual(ctx.exception.status_code, 403)
+
+    def test_client_api_rechaza_endpoint_no_listado(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise AssertionError("La allowlist debe cortar antes de llamar al panel")
+
+        client = PterodactylClientApi("http://pterodactyl.test", "client-api-secret", httpx.MockTransport(handler))
+
+        with self.assertRaises(PterodactylError) as ctx:
+            client.request("GET", "node91", "settings")
+
+        client.close()
+        self.assertEqual(ctx.exception.status_code, 403)
+
+    def test_upload_rechaza_url_firmada_de_host_no_confiable(self) -> None:
+        upload_calls: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/client/servers/node91/files/upload":
+                return httpx.Response(200, json={"attributes": {"url": "https://evil.test/upload?token=signed"}})
+            upload_calls.append(request)
+            return httpx.Response(204)
+
+        client = PterodactylClientApi(
+            "http://pterodactyl.test",
+            "client-api-secret",
+            httpx.MockTransport(handler),
+            trusted_upload_hosts=["wings.test"],
+        )
+
+        with self.assertRaises(PterodactylError) as ctx:
+            client.upload_file("node91", "bot.zip", io.BytesIO(b"zip-data"), "/", "application/zip")
+
+        client.close()
+        self.assertEqual(ctx.exception.status_code, 502)
+        self.assertEqual(upload_calls, [])
+
+    def test_upload_rechaza_url_con_credenciales_incrustadas(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/api/client/servers/node91/files/upload":
+                return httpx.Response(200, json={"attributes": {"url": "https://user:pass@wings.test/upload?token=signed"}})
+            raise AssertionError("No debio subir a una URL con credenciales")
+
+        client = PterodactylClientApi(
+            "http://pterodactyl.test",
+            "client-api-secret",
+            httpx.MockTransport(handler),
+            trusted_upload_hosts=["wings.test"],
+        )
+
+        with self.assertRaises(PterodactylError) as ctx:
+            client.upload_file("node91", "bot.zip", io.BytesIO(b"zip-data"), "/", "application/zip")
+
+        client.close()
+        self.assertEqual(ctx.exception.status_code, 502)
+
+    def _cliente_con_url_firmada(self, signed_url: str, upload_status: int = 204, trusted=("wings.test",)):
+        calls: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(request)
+            if request.url.path == "/api/client/servers/node91/files/upload":
+                return httpx.Response(200, json={"attributes": {"url": signed_url}})
+            return httpx.Response(upload_status)
+
+        client = PterodactylClientApi(
+            "http://pterodactyl.test",
+            "client-api-secret",
+            httpx.MockTransport(handler),
+            trusted_upload_hosts=list(trusted),
+        )
+        return client, calls
+
+    def test_upload_rechaza_puerto_invalido_sin_excepcion_sin_controlar(self) -> None:
+        client, calls = self._cliente_con_url_firmada("https://wings.test:99999/upload?token=x")
+
+        with self.assertRaises(PterodactylError) as ctx:
+            client.upload_file("node91", "bot.zip", io.BytesIO(b"zip-data"), "/", "application/zip")
+
+        client.close()
+        self.assertEqual(ctx.exception.status_code, 502)
+        self.assertEqual(len(calls), 1)  # solo la peticion de la URL firmada
+
+    def test_upload_acepta_hostname_con_punto_final_si_es_confiable(self) -> None:
+        client, calls = self._cliente_con_url_firmada("https://wings.test./upload?token=x")
+
+        client.upload_file("node91", "bot.zip", io.BytesIO(b"zip-data"), "/", "application/zip")
+        client.close()
+        self.assertEqual(len(calls), 2)
+
+    def test_upload_ipv6_corchetes_confiable_y_puerto_distinto_bloqueado(self) -> None:
+        client, calls = self._cliente_con_url_firmada(
+            "http://[::1]:8080/upload?token=x", trusted=("[::1]:8080",),
+        )
+        client.upload_file("node91", "bot.zip", io.BytesIO(b"zip-data"), "/", "application/zip")
+        client.close()
+        self.assertEqual(len(calls), 2)
+
+        client, calls = self._cliente_con_url_firmada(
+            "http://[::1]:9999/upload?token=x", trusted=("[::1]:8080",),
+        )
+        with self.assertRaises(PterodactylError) as ctx:
+            client.upload_file("node91", "bot.zip", io.BytesIO(b"zip-data"), "/", "application/zip")
+        client.close()
+        self.assertEqual(ctx.exception.status_code, 502)
+        self.assertEqual(len(calls), 1)
+
+    def test_upload_rechaza_ip_decimal_no_confiable(self) -> None:
+        client, calls = self._cliente_con_url_firmada("http://2130706433/upload?token=x")
+
+        with self.assertRaises(PterodactylError) as ctx:
+            client.upload_file("node91", "bot.zip", io.BytesIO(b"zip-data"), "/", "application/zip")
+
+        client.close()
+        self.assertEqual(ctx.exception.status_code, 502)
+        self.assertEqual(len(calls), 1)
+
+    def test_upload_host_puerto_restringe_otros_puertos(self) -> None:
+        client, calls = self._cliente_con_url_firmada(
+            "https://wings.test:9999/upload?token=x", trusted=("wings.test:8443",),
+        )
+        with self.assertRaises(PterodactylError) as ctx:
+            client.upload_file("node91", "bot.zip", io.BytesIO(b"zip-data"), "/", "application/zip")
+        client.close()
+        self.assertEqual(ctx.exception.status_code, 502)
+        self.assertEqual(len(calls), 1)
+
+        client, calls = self._cliente_con_url_firmada(
+            "https://wings.test:8443/upload?token=x", trusted=("wings.test:8443",),
+        )
+        client.upload_file("node91", "bot.zip", io.BytesIO(b"zip-data"), "/", "application/zip")
+        client.close()
+        self.assertEqual(len(calls), 2)
+
+    def test_upload_3xx_no_es_subida_exitosa(self) -> None:
+        client, calls = self._cliente_con_url_firmada(
+            "https://wings.test/upload?token=x", upload_status=307,
+        )
+
+        with self.assertRaises(PterodactylError) as ctx:
+            client.upload_file("node91", "bot.zip", io.BytesIO(b"zip-data"), "/", "application/zip")
+
+        client.close()
+        self.assertEqual(ctx.exception.status_code, 502)
+        self.assertEqual(len(calls), 2)
+
+    def test_client_api_timeout_lleva_kind_timeout(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectTimeout("tardo")
+
+        client = PterodactylClientApi("http://pterodactyl.test", "client-api-secret", httpx.MockTransport(handler))
+        with self.assertRaises(PterodactylError) as ctx:
+            client.request("GET", "node91", "resources")
+        client.close()
+
+        self.assertEqual(ctx.exception.status_code, 504)
+        self.assertEqual(ctx.exception.kind, "timeout")
+
+    def test_client_api_error_comunicacion_lleva_kind_communication(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("sin conexion")
+
+        client = PterodactylClientApi("http://pterodactyl.test", "client-api-secret", httpx.MockTransport(handler))
+        with self.assertRaises(PterodactylError) as ctx:
+            client.request("GET", "node91", "resources")
+        client.close()
+
+        self.assertEqual(ctx.exception.status_code, 502)
+        self.assertEqual(ctx.exception.kind, "communication")
+
+    def test_client_api_respuesta_http_lleva_kind_http(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(400, json={"errors": [{"detail": "unknown archive"}]})
+
+        client = PterodactylClientApi("http://pterodactyl.test", "client-api-secret", httpx.MockTransport(handler))
+        with self.assertRaises(PterodactylError) as ctx:
+            client.request("GET", "node91", "resources")
+        client.close()
+
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertEqual(ctx.exception.kind, "http")
 
 
 if __name__ == "__main__":

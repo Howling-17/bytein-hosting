@@ -15,6 +15,8 @@ type ErrorCode string
 const (
 	ErrCodeIsDirectory    ErrorCode = "E_ISDIR"
 	ErrCodeDiskSpace      ErrorCode = "E_NODISK"
+	ErrCodeTooManyEntries ErrorCode = "E_TOOMANY"
+	ErrCodeTooLarge       ErrorCode = "E_TOOLARGE"
 	ErrCodeUnknownArchive ErrorCode = "E_UNKNFMT"
 	ErrCodePathResolution ErrorCode = "E_BADPATH"
 	ErrCodeDenylistFile   ErrorCode = "E_DENYLIST"
@@ -56,6 +58,10 @@ func (e *Error) Error() string {
 		return fmt.Sprintf("filesystem: cannot perform action: [%s] is a directory", e.resolved)
 	case ErrCodeDiskSpace:
 		return "filesystem: not enough disk space"
+	case ErrCodeTooManyEntries:
+		return "filesystem: archive contains too many entries"
+	case ErrCodeTooLarge:
+		return "filesystem: archive exceeds the maximum extracted size"
 	case ErrCodeUnknownArchive:
 		return "filesystem: unknown archive format"
 	case ErrCodeDenylistFile:

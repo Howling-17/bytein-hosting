@@ -20,6 +20,17 @@ import (
 	"github.com/pterodactyl/wings/server/filesystem/archiverext"
 )
 
+// maxArchiveEntries bounds how many entries (files and directories) a single
+// archive extraction may contain, regardless of the server disk limit. It
+// protects against inode/CPU/memory exhaustion from crafted archives.
+const maxArchiveEntries = 10_000
+
+// maxExtractedBytes bounds the total declared bytes a single extraction may
+// materialize, independently of the server disk quota (including unlimited
+// servers). It is a var so tests can shrink it without huge fixtures;
+// production code never mutates it.
+var maxExtractedBytes int64 = 10 << 30
+
 // CompressFiles compresses all the files matching the given paths in the
 // specified directory. This function also supports passing nested paths to only
 // compress certain files and folders when working in a larger directory. This
@@ -103,12 +114,9 @@ func (fs *Filesystem) archiverFileSystem(ctx context.Context, p string) (iofs.FS
 // SpaceAvailableForDecompression looks through a given archive and determines
 // if decompressing it would put the server over its allocated disk space limit.
 func (fs *Filesystem) SpaceAvailableForDecompression(ctx context.Context, dir string, file string) error {
-	// Don't waste time trying to determine this if we know the server will have the space for
-	// it since there is no limit.
-	if fs.MaxDisk() <= 0 {
-		return nil
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-
 	fsys, archive, err := fs.archiverFileSystem(ctx, filepath.Join(dir, file))
 	if err != nil {
 		if errors.Is(err, archives.NoMatch) {
@@ -118,10 +126,45 @@ func (fs *Filesystem) SpaceAvailableForDecompression(ctx context.Context, dir st
 	}
 	defer archive.Close()
 
+	hasDiskLimit := fs.MaxDisk() > 0
 	var size atomic.Int64
+	entries := 0
+	var extractedBytes int64
 	return iofs.WalkDir(fsys, ".", func(path string, d iofs.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		// Count every archive entry (files and directories, ignored or not)
+		// even without a disk limit: the entry cap is independent of quota.
+		if path != "." {
+			entries++
+			if entries > maxArchiveEntries {
+				return newFilesystemError(ErrCodeTooManyEntries, nil)
+			}
+
+			// Byte cap: only entries that will actually be written add
+			// their declared size, so ignored entries cannot inflate it.
+			// The prospective comparison runs before adding, so the
+			// accumulator can never overflow past the cap.
+			if err := fs.IsIgnored(filepath.Join(dir, path)); err == nil {
+				info, err := d.Info()
+				if err != nil {
+					return err
+				}
+				if declared := info.Size(); declared > 0 {
+					if declared > maxExtractedBytes-extractedBytes {
+						return newFilesystemError(ErrCodeTooLarge, nil)
+					}
+					extractedBytes += declared
+				}
+			}
+		}
+		if !hasDiskLimit {
+			return nil
 		}
 
 		select {
@@ -207,6 +250,20 @@ type extractStreamOptions struct {
 	Reader io.Reader
 }
 
+// contextReader fails reads once ctx is done, so a long single-entry copy
+// can be interrupted mid-entry without changing Filesystem.Write's API.
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (cr *contextReader) Read(p []byte) (int, error) {
+	if err := cr.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return cr.r.Read(p)
+}
+
 func (fs *Filesystem) extractStream(ctx context.Context, opts extractStreamOptions) error {
 	// See if it's a compressed archive, such as TAR or a ZIP
 	ex, ok := opts.Format.(archives.Extractor)
@@ -241,9 +298,19 @@ func (fs *Filesystem) extractStream(ctx context.Context, opts extractStreamOptio
 
 		// Read in 4 KB chunks
 		buf := make([]byte, 4096)
+		var extractedBytes int64
 		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			n, err := reader.Read(buf)
 			if n > 0 {
+
+				// Extracted-bytes cap before writing this chunk (the
+				// quota check below stays untouched for finite limits).
+				if int64(n) > maxExtractedBytes-extractedBytes {
+					return newFilesystemError(ErrCodeTooLarge, nil)
+				}
 
 				// Check quota before writing the chunk
 				if quotaErr := fs.HasSpaceFor(int64(n)); quotaErr != nil {
@@ -257,6 +324,7 @@ func (fs *Filesystem) extractStream(ctx context.Context, opts extractStreamOptio
 
 				// Add to quota
 				fs.addDisk(int64(n))
+				extractedBytes += int64(n)
 			}
 
 			if err != nil {
@@ -273,8 +341,19 @@ func (fs *Filesystem) extractStream(ctx context.Context, opts extractStreamOptio
 		return nil
 	}
 
-	// Decompress and extract archive
+	// Decompress and extract archive. The entry counter runs before
+	// IsIgnored so ignored entries cannot evade the limit, and it is a
+	// second line of defense if the archive changed after the pre-check.
+	entries := 0
+	var extractedBytes int64
 	return ex.Extract(ctx, opts.Reader, func(ctx context.Context, f archives.FileInfo) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		entries++
+		if entries > maxArchiveEntries {
+			return newFilesystemError(ErrCodeTooManyEntries, nil)
+		}
 		p := filepath.Join(opts.Directory, f.NameInArchive)
 		// If it is ignored, just don't do anything with the entry and skip over it.
 		if err := fs.IsIgnored(p); err != nil {
@@ -288,12 +367,26 @@ func (fs *Filesystem) extractStream(ctx context.Context, opts extractStreamOptio
 			}
 			return nil
 		}
+		// Prospective byte check before opening/truncating the destination:
+		// declared sizes bound what Write will copy (LimitReader), so the
+		// accumulator can never overflow past the cap.
+		if f.Size() > maxExtractedBytes-extractedBytes {
+			return newFilesystemError(ErrCodeTooLarge, nil)
+		}
+		extractedBytes += f.Size()
 		r, err := f.Open()
 		if err != nil {
 			return err
 		}
 		defer r.Close()
-		if err := fs.Write(p, r, f.Size(), f.Mode()); err != nil {
+		// Strip special mode bits from the archive entry: setuid, setgid
+		// and sticky never need to be materialized by an extraction, while
+		// normal permissions (including executable) are preserved.
+		mode := f.Mode() &^ (ufs.ModeSetuid | ufs.ModeSetgid | ufs.ModeSticky)
+		if err := fs.Write(p, &contextReader{ctx: ctx, r: r}, f.Size(), mode); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			return wrapError(err, opts.FileName)
 		}
 		// Update the file modification time to the one set in the archive.
