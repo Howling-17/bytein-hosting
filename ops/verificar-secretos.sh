@@ -1,10 +1,13 @@
 #!/bin/sh
-# Preflight de credenciales de MariaDB (panel de Pterodactyl).
+# Preflight de credenciales de MariaDB (panel de Pterodactyl) y del portal.
 #
-# Comprueba PTERODACTYL_DB_PASSWORD y PTERODACTYL_DB_ROOT_PASSWORD sin
+# Comprueba PTERODACTYL_DB_PASSWORD, PTERODACTYL_DB_ROOT_PASSWORD,
+# BYTEIN_PORTAL_DB_PASSWORD y BYTEIN_BOOTSTRAP_ADMIN_PASSWORD sin
 # imprimir, registrar ni transmitir sus valores: solo el nombre de cada
 # variable y un estado (OK / REVISAR). Pensado para ejecutarse en el
 # servidor antes de desplegar, con el .env real (nunca commiteado).
+# Tambien informa del BYTEIN_RUNTIME_ENV efectivo (production por defecto
+# si falta o es invalido; development solo aviso en local).
 #
 # Uso: ops/verificar-secretos.sh [ruta-al-.env]
 # Sale con codigo 1 si alguna variable esta ausente, vacia, usa un valor
@@ -41,7 +44,7 @@ comprobar() {
     fi
 
     case "$valor" in
-        local-only-change-this-db-password|local-only-change-this-root-password)
+        local-only-change-this-db-password|local-only-change-this-root-password|local-only-change-this-portal-db-password|local-only-change-this-admin-password)
             echo "$nombre: REVISAR (valor por defecto conocido)"
             fallos=1
             return
@@ -59,5 +62,26 @@ comprobar() {
 
 comprobar PTERODACTYL_DB_PASSWORD
 comprobar PTERODACTYL_DB_ROOT_PASSWORD
+comprobar BYTEIN_PORTAL_DB_PASSWORD
+comprobar BYTEIN_BOOTSTRAP_ADMIN_PASSWORD
+
+# Modo de ejecucion efectivo (production es el defecto tambien si falta o
+# es invalido, igual que en el portal y en el wrapper de MariaDB).
+modo=$(grep -E "^BYTEIN_RUNTIME_ENV=" "$ENV_FILE" | tail -n 1 | cut -d= -f2- | tr -d '\r' | sed 's/[[:space:]][[:space:]]*#.*$//; s/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]' || true)
+case "$modo" in
+    production)
+        echo "BYTEIN_RUNTIME_ENV: production"
+        ;;
+    development)
+        echo "BYTEIN_RUNTIME_ENV: development (solo local; en produccion debe ser production)"
+        ;;
+    "")
+        echo "BYTEIN_RUNTIME_ENV: ausente (se asume production)"
+        ;;
+    *)
+        echo "BYTEIN_RUNTIME_ENV: REVISAR (valor no valido; la aplicacion asume production)"
+        fallos=1
+        ;;
+esac
 
 exit "$fallos"

@@ -598,10 +598,16 @@ class SupportPermissionMatrixTests(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code, 404)
 
 
+def _bash_exe() -> str:
+    """Git Bash si existe (entiende rutas Windows); si no, el bash del PATH."""
+    candidato = r"C:\Program Files\Git\bin\bash.exe"
+    return candidato if os.path.exists(candidato) else "bash"
+
+
 def _bash_funcional() -> bool:
     """True solo si `bash -c true` funciona (evita stubs de WSL sin distro)."""
     try:
-        result = subprocess.run(["bash", "-c", "true"], capture_output=True, timeout=10, check=False)
+        result = subprocess.run([_bash_exe(), "-c", "true"], capture_output=True, timeout=10, check=False)
     except (OSError, subprocess.SubprocessError):
         return False
     return result.returncode == 0
@@ -618,7 +624,7 @@ class PreflightScriptTests(unittest.TestCase):
             env_path = handle.name
         try:
             return subprocess.run(
-                ["bash", str(script), env_path],
+                [_bash_exe(), str(script).replace("\\", "/"), env_path.replace("\\", "/")],
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -644,6 +650,8 @@ class PreflightScriptTests(unittest.TestCase):
         result = self._run(
             f"PTERODACTYL_DB_PASSWORD={db_value}\n"
             f"PTERODACTYL_DB_ROOT_PASSWORD={root_value}\n"
+            "BYTEIN_PORTAL_DB_PASSWORD=una-clave-portal-bien-larga-789\n"
+            "BYTEIN_BOOTSTRAP_ADMIN_PASSWORD=otra-clave-admin-bien-larga-000\n"
         )
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -684,9 +692,256 @@ class PreflightScriptTests(unittest.TestCase):
             "PTERODACTYL_DB_PASSWORD=local-only-change-this-db-password\n"
             "PTERODACTYL_DB_PASSWORD=una-clave-mariadb-bien-larga-123\n"
             "PTERODACTYL_DB_ROOT_PASSWORD=otra-clave-root-bien-larga-456\n"
+            "BYTEIN_PORTAL_DB_PASSWORD=una-clave-portal-bien-larga-789\n"
+            "BYTEIN_BOOTSTRAP_ADMIN_PASSWORD=otra-clave-admin-bien-larga-000\n"
         )
         self.assertEqual(good_last.returncode, 0, good_last.stdout + good_last.stderr)
         self.assertIn("PTERODACTYL_DB_PASSWORD: OK", good_last.stdout)
+
+    def test_defaults_del_portal_fallan_sin_revelar_valores(self) -> None:
+        result = self._run(
+            "PTERODACTYL_DB_PASSWORD=una-clave-mariadb-bien-larga-123\n"
+            "PTERODACTYL_DB_ROOT_PASSWORD=otra-clave-root-bien-larga-456\n"
+            "BYTEIN_PORTAL_DB_PASSWORD=local-only-change-this-portal-db-password\n"
+            "BYTEIN_BOOTSTRAP_ADMIN_PASSWORD=local-only-change-this-admin-password\n"
+        )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("PTERODACTYL_DB_PASSWORD: OK", result.stdout)
+        self.assertIn("BYTEIN_PORTAL_DB_PASSWORD: REVISAR", result.stdout)
+        self.assertIn("BYTEIN_BOOTSTRAP_ADMIN_PASSWORD: REVISAR", result.stdout)
+        self.assertNotIn("local-only", result.stdout + result.stderr)
+
+    def test_todas_fuertes_y_modo_development_informado(self) -> None:
+        result = self._run(
+            "PTERODACTYL_DB_PASSWORD=una-clave-mariadb-bien-larga-123\n"
+            "PTERODACTYL_DB_ROOT_PASSWORD=otra-clave-root-bien-larga-456\n"
+            "BYTEIN_PORTAL_DB_PASSWORD=una-clave-portal-bien-larga-789\n"
+            "BYTEIN_BOOTSTRAP_ADMIN_PASSWORD=otra-clave-admin-bien-larga-000\n"
+            "BYTEIN_RUNTIME_ENV=development\n"
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("BYTEIN_PORTAL_DB_PASSWORD: OK", result.stdout)
+        self.assertIn("BYTEIN_RUNTIME_ENV: development", result.stdout)
+        self.assertNotIn("una-clave-portal", result.stdout + result.stderr)
+
+    def test_modo_invalido_es_revisar(self) -> None:
+        result = self._run(
+            "PTERODACTYL_DB_PASSWORD=una-clave-mariadb-bien-larga-123\n"
+            "PTERODACTYL_DB_ROOT_PASSWORD=otra-clave-root-bien-larga-456\n"
+            "BYTEIN_PORTAL_DB_PASSWORD=una-clave-portal-bien-larga-789\n"
+            "BYTEIN_BOOTSTRAP_ADMIN_PASSWORD=otra-clave-admin-bien-larga-000\n"
+            "BYTEIN_RUNTIME_ENV=staging\n"
+        )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("BYTEIN_RUNTIME_ENV: REVISAR", result.stdout)
+
+
+@unittest.skipUnless(_bash_funcional(), "bash funcional no disponible en este entorno")
+class MariaDBEntrypointTests(unittest.TestCase):
+    """El wrapper debe bloquear defaults/cortas en produccion sin revelar valores."""
+
+    def _run_wrapper(self, env_overrides: dict, args: list) -> subprocess.CompletedProcess:
+        wrapper = Path(__file__).resolve().parents[2] / "ops" / "mariadb-entrypoint.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp) / "official-stub.sh"
+            stub.write_text('#!/bin/bash\necho "DELEGADO:$*"\n', encoding="utf-8")
+            env = dict(os.environ)
+            for clave in (
+                "MARIADB_PASSWORD", "MYSQL_PASSWORD", "MARIADB_ROOT_PASSWORD",
+                "MYSQL_ROOT_PASSWORD", "MARIADB_PASSWORD_FILE", "MYSQL_PASSWORD_FILE",
+                "MARIADB_ROOT_PASSWORD_FILE", "MYSQL_ROOT_PASSWORD_FILE",
+                "MARIADB_RANDOM_ROOT_PASSWORD", "MARIADB_ALLOW_EMPTY_ROOT_PASSWORD",
+                "BYTEIN_RUNTIME_ENV",
+            ):
+                env.pop(clave, None)
+            env["BYTEIN_OFFICIAL_ENTRYPOINT"] = str(stub).replace("\\", "/")
+            env.update(env_overrides)
+            git_bin = os.path.dirname(_bash_exe())
+            if os.path.exists(os.path.join(git_bin, "bash.exe")):
+                env["PATH"] = git_bin + os.pathsep + env.get("PATH", "")
+            return subprocess.run(
+                [_bash_exe(), str(wrapper).replace("\\", "/"), *args],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+                env=env,
+            )
+
+    def test_produccion_bloquea_default_sin_delegar(self) -> None:
+        result = self._run_wrapper(
+            {
+                "MARIADB_PASSWORD": "local-only-change-this-db-password",
+                "MARIADB_ROOT_PASSWORD": "otra-clave-root-bien-larga-456",
+            },
+            ["--default-authentication-plugin=mysql_native_password"],
+        )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("MARIADB_PASSWORD", result.stderr)
+        self.assertNotIn("DELEGADO", result.stdout)
+        self.assertNotIn("local-only-change-this-db-password", result.stdout + result.stderr)
+
+    def test_produccion_bloquea_clave_corta_y_ausente(self) -> None:
+        corta = self._run_wrapper(
+            {
+                "MARIADB_PASSWORD": "una-clave-mariadb-bien-larga-123",
+                "MARIADB_ROOT_PASSWORD": "corta123",
+            },
+            ["mariadbd"],
+        )
+        self.assertEqual(corta.returncode, 1)
+        self.assertIn("MARIADB_ROOT_PASSWORD", corta.stderr)
+        self.assertNotIn("corta123", corta.stdout + corta.stderr)
+
+        ausente = self._run_wrapper(
+            {"MARIADB_ROOT_PASSWORD": "otra-clave-root-bien-larga-456"},
+            ["mariadbd"],
+        )
+        self.assertEqual(ausente.returncode, 1)
+        self.assertIn("MARIADB_PASSWORD", ausente.stderr)
+
+    def test_produccion_delega_con_argumentos_intactos(self) -> None:
+        result = self._run_wrapper(
+            {
+                "MARIADB_PASSWORD": "una-clave-mariadb-bien-larga-123",
+                "MARIADB_ROOT_PASSWORD": "otra-clave-root-bien-larga-456",
+            },
+            ["--default-authentication-plugin=mysql_native_password"],
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("DELEGADO:--default-authentication-plugin=mysql_native_password", result.stdout)
+
+    def test_desarrollo_avisa_y_delega(self) -> None:
+        result = self._run_wrapper(
+            {
+                "BYTEIN_RUNTIME_ENV": "development",
+                "MARIADB_PASSWORD": "local-only-change-this-db-password",
+                "MARIADB_ROOT_PASSWORD": "otra-clave-root-bien-larga-456",
+            },
+            ["mariadbd"],
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("DELEGADO", result.stdout)
+        self.assertIn("MARIADB_PASSWORD", result.stderr)
+        self.assertNotIn("local-only-change-this-db-password", result.stdout + result.stderr)
+
+    def test_ayuda_delega_sin_chequear(self) -> None:
+        result = self._run_wrapper(
+            {"MARIADB_PASSWORD": "local-only-change-this-db-password"},
+            ["--help"],
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("DELEGADO:--help", result.stdout)
+
+    def test_alias_mysql_y_archivo_file(self) -> None:
+        alias = self._run_wrapper(
+            {
+                "MYSQL_PASSWORD": "local-only-change-this-db-password",
+                "MARIADB_ROOT_PASSWORD": "otra-clave-root-bien-larga-456",
+            },
+            ["mariadbd"],
+        )
+        self.assertEqual(alias.returncode, 1)
+        self.assertIn("MARIADB_PASSWORD", alias.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            secret = Path(tmp) / "db-password.txt"
+            secret.write_text("una-clave-desde-archivo-bien-larga\n", encoding="utf-8")
+            desde_archivo = self._run_wrapper(
+                {
+                    "MARIADB_PASSWORD_FILE": str(secret).replace("\\", "/"),
+                    "MARIADB_ROOT_PASSWORD": "otra-clave-root-bien-larga-456",
+                },
+                ["mariadbd"],
+            )
+        self.assertEqual(desde_archivo.returncode, 0, desde_archivo.stdout + desde_archivo.stderr)
+        self.assertIn("DELEGADO", desde_archivo.stdout)
+
+    def test_precedencia_mariadb_file_sobre_mysql_directo(self) -> None:
+        # Precedencia oficial: MARIADB_PASSWORD_FILE gana a MYSQL_PASSWORD
+        # directo, aunque este ultimo contenga el default conocido.
+        with tempfile.TemporaryDirectory() as tmp:
+            secret = Path(tmp) / "db-password.txt"
+            secret.write_text("una-clave-desde-archivo-bien-larga\n", encoding="utf-8")
+            result = self._run_wrapper(
+                {
+                    "MYSQL_PASSWORD": "local-only-change-this-db-password",
+                    "MARIADB_PASSWORD_FILE": str(secret).replace("\\", "/"),
+                    "MARIADB_ROOT_PASSWORD": "otra-clave-root-bien-larga-456",
+                },
+                ["mariadbd"],
+            )
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("DELEGADO", result.stdout)
+        self.assertNotIn("local-only-change-this-db-password", result.stdout + result.stderr)
+        self.assertNotIn("una-clave-desde-archivo", result.stdout + result.stderr)
+
+    def test_archivo_file_con_defecto_bloquea(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            secret = Path(tmp) / "db-password.txt"
+            secret.write_text("local-only-change-this-db-password\n", encoding="utf-8")
+            result = self._run_wrapper(
+                {
+                    "MARIADB_PASSWORD_FILE": str(secret).replace("\\", "/"),
+                    "MARIADB_ROOT_PASSWORD": "otra-clave-root-bien-larga-456",
+                },
+                ["mariadbd"],
+            )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("MARIADB_PASSWORD", result.stderr)
+        self.assertNotIn("DELEGADO", result.stdout)
+        self.assertNotIn("local-only-change-this-db-password", result.stdout + result.stderr)
+
+    def test_runtime_con_espacios_es_development(self) -> None:
+        result = self._run_wrapper(
+            {
+                "BYTEIN_RUNTIME_ENV": "  Development  ",
+                "MARIADB_PASSWORD": "local-only-change-this-db-password",
+                "MARIADB_ROOT_PASSWORD": "otra-clave-root-bien-larga-456",
+            },
+            ["mariadbd"],
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("DELEGADO", result.stdout)
+        self.assertIn("MARIADB_PASSWORD", result.stderr)
+        self.assertNotIn("local-only-change-this-db-password", result.stdout + result.stderr)
+
+    def test_runtime_invalido_es_production_con_aviso(self) -> None:
+        fuerte = self._run_wrapper(
+            {
+                "BYTEIN_RUNTIME_ENV": "staging",
+                "MARIADB_PASSWORD": "una-clave-mariadb-bien-larga-123",
+                "MARIADB_ROOT_PASSWORD": "otra-clave-root-bien-larga-456",
+            },
+            ["mariadbd"],
+        )
+        self.assertEqual(fuerte.returncode, 0, fuerte.stdout + fuerte.stderr)
+        self.assertIn("BYTEIN_RUNTIME_ENV no valido", fuerte.stderr)
+        self.assertIn("DELEGADO", fuerte.stdout)
+        self.assertNotIn("una-clave-mariadb", fuerte.stdout + fuerte.stderr)
+
+        defecto = self._run_wrapper(
+            {
+                "BYTEIN_RUNTIME_ENV": "staging",
+                "MARIADB_PASSWORD": "local-only-change-this-db-password",
+                "MARIADB_ROOT_PASSWORD": "otra-clave-root-bien-larga-456",
+            },
+            ["mariadbd"],
+        )
+        self.assertEqual(defecto.returncode, 1)
+        self.assertIn("BYTEIN_RUNTIME_ENV no valido", defecto.stderr)
+        self.assertNotIn("DELEGADO", defecto.stdout)
+        self.assertNotIn("local-only-change-this-db-password", defecto.stdout + defecto.stderr)
 
 
 if __name__ == "__main__":

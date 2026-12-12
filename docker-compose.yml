@@ -11,9 +11,13 @@ services:
     image: mariadb:11
     restart: unless-stopped
     command: --default-authentication-plugin=mysql_native_password
-    environment: *database-credentials
+    entrypoint: ["/bin/bash", "/usr/local/bin/bytein-mariadb-entrypoint.sh"]
+    environment:
+      <<: *database-credentials
+      BYTEIN_RUNTIME_ENV: ${BYTEIN_RUNTIME_ENV:-production}
     volumes:
       - pterodactyl_database:/var/lib/mysql
+      - ./ops/mariadb-entrypoint.sh:/usr/local/bin/bytein-mariadb-entrypoint.sh:ro
     healthcheck:
       test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
       interval: 5s
