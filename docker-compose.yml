@@ -6,6 +6,12 @@ x-database-credentials: &database-credentials
   MARIADB_PASSWORD: ${PTERODACTYL_DB_PASSWORD:?Define PTERODACTYL_DB_PASSWORD en .env}
   MARIADB_ROOT_PASSWORD: ${PTERODACTYL_DB_ROOT_PASSWORD:?Define PTERODACTYL_DB_ROOT_PASSWORD en .env}
 
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   database:
     image: mariadb:11
@@ -23,21 +29,46 @@ services:
       interval: 5s
       timeout: 5s
       retries: 20
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "0.75"
+        reservations:
+          memory: 256M
+    logging: *logging
 
   cache:
     image: redis:7-alpine
     restart: unless-stopped
+    command: ["redis-server", "--maxmemory", "192mb", "--maxmemory-policy", "volatile-lru"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
       retries: 20
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.25"
+        reservations:
+          memory: 64M
+    logging: *logging
 
   mailpit:
-    image: axllent/mailpit:latest
+    image: axllent/mailpit:v1.35.0@sha256:e8e223dffcee725fc0e54371980e4c640a8994bcc38426a381f71988ef0749ec
     restart: unless-stopped
     ports:
       - "127.0.0.1:8026:8025"
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: "0.25"
+        reservations:
+          memory: 32M
+    logging: *logging
     environment:
       MP_SMTP_FORWARD_TO: ${MAILPIT_FORWARD_TO:-}
       MP_SMTP_FORWARD_HOST: ${MAILPIT_FORWARD_HOST:-}
@@ -107,6 +138,22 @@ services:
       - pterodactyl_nginx:/etc/nginx/http.d
       - pterodactyl_certs:/etc/letsencrypt
       - pterodactyl_logs:/app/storage/logs
+    deploy:
+      resources:
+        limits:
+          memory: 1024M
+          cpus: "1.0"
+        reservations:
+          memory: 384M
+    logging: *logging
+    # Liveness HTTP (nginx+php-fpm responden); no confirma conectividad con
+    # MariaDB ni readiness real de la aplicacion.
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://127.0.0.1/"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
 
   portal-database:
     image: postgres:16-alpine
@@ -122,6 +169,14 @@ services:
       interval: 5s
       timeout: 5s
       retries: 15
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+        reservations:
+          memory: 128M
+    logging: *logging
 
   portal:
     image: bytein-hosting-portal:local
@@ -177,6 +232,14 @@ services:
       interval: 10s
       timeout: 3s
       retries: 10
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "0.5"
+        reservations:
+          memory: 128M
+    logging: *logging
 
 volumes:
   pterodactyl_database:
