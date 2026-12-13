@@ -132,6 +132,8 @@ services:
       MAIL_ENCRYPTION: ${PTERODACTYL_SMTP_ENCRYPTION:-null}
       MAIL_FROM_ADDRESS: ${PTERODACTYL_MAIL_FROM:-no-reply@bytein.local}
       MAIL_FROM_NAME: ByteIN Hosting
+      APP_KEY: ${APP_KEY:?Define APP_KEY en .env}
+      HASHIDS_SALT: ${HASHIDS_SALT:?Define HASHIDS_SALT en .env}
       HASHIDS_LENGTH: "8"
     volumes:
       - pterodactyl_var:/app/var
