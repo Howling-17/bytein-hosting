@@ -1,0 +1,27 @@
+# Secretos y entorno local (el .env real nunca entra; se inyecta por Compose)
+.env
+.env.*
+!.env.example
+!.env.ci
+
+# Dependencias locales: se instalan dentro de la imagen (Yarn/Composer)
+vendor
+node_modules
+
+# Caches y temporales de ejecucion (los recrea el Dockerfile / Laravel)
+bootstrap/cache/*
+storage/logs/*
+storage/framework/cache/*
+storage/framework/sessions/*
+storage/framework/views/*
+*.log
+.phpunit.result.cache
+.php-cs-fixer.cache
+coverage.xml
+
+# Desarrollo: no necesarios para la imagen de produccion
+tests
+public/hot
+.git
+.idea
+.vscode

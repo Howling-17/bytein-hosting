@@ -1,0 +1,15 @@
+# Secretos
+.env
+**/.env
+.env.*
+**/.env.*
+
+# Python local (la imagen copia solo requirements.txt y app/)
+**/__pycache__
+**/*.py[cod]
+.venv
+venv
+
+# No necesarios para la imagen
+tests
+*.log
