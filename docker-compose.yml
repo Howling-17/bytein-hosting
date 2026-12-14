@@ -190,6 +190,10 @@ services:
         condition: service_healthy
     ports:
       - "127.0.0.1:8090:8090"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - type: bind
         source: ${BYTEIN_PORTAL_HOST_DATA_PATH:-./portal-data}
